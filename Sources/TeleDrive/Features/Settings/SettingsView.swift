@@ -9,7 +9,7 @@ struct SettingsView: View {
 
     var body: some View {
         Form {
-            Section("Appearance") {
+            Section("Appearance & Desktop") {
                 Picker("Theme", selection: $theme) {
                     Text("System").tag("System")
                     Text("Light").tag("Light")
@@ -17,6 +17,9 @@ struct SettingsView: View {
                 }
                 .pickerStyle(.segmented)
                 .onChange(of: theme) { _, value in model.themeChoice = value }
+
+                Toggle("Show Menu Bar Extra", isOn: $model.showMenuBarExtra)
+                Toggle("Enable macOS Notifications", isOn: $model.notificationsEnabled)
             }
 
             Section("Telegram Account") {
@@ -73,7 +76,7 @@ struct SettingsView: View {
             }
 
             Section("About") {
-                LabeledContent("Version", value: "0.4.0 (Phase 3)")
+                LabeledContent("Version", value: "0.5.0 (Phase 4)")
                 LabeledContent("Engine", value: "Telegram TDLib (1.8.71)")
             }
         }

@@ -873,6 +873,133 @@ struct TeleDriveVerificationRunner {
             try assertEqual(cache.existingCachedURL(for: small), previewURL)
         }
 
+        // ============================================================
+        // MARK: - Phase 4 Tests (Preferences, Dashboard, Speed, Notifications, Quick Access)
+        // ============================================================
+
+        await run("Phase 4 | AppPreferencesStore: theme, view mode, notifications, menu bar, favorites, pins, and MRU") {
+            let suite = "com.riyad.TeleDrive.prefs.\(UUID().uuidString)"
+            defer { UserDefaults.standard.removePersistentDomain(forName: suite) }
+
+            let prefs = AppPreferencesStore(suiteName: suite)
+            try assertEqual(prefs.theme, .system)
+            try assertEqual(prefs.notificationsEnabled, true)
+            try assertEqual(prefs.showMenuBarExtra, true)
+
+            prefs.theme = .dark
+            prefs.viewModeRaw = "Grid"
+            prefs.sortOptionRaw = FileSortOption.sizeDescending.rawValue
+            prefs.notificationsEnabled = false
+            prefs.showMenuBarExtra = false
+
+            // Re-open with same suite to verify persistence.
+            let reloaded = AppPreferencesStore(suiteName: suite)
+            try assertEqual(reloaded.theme, .dark)
+            try assertEqual(reloaded.viewModeRaw, "Grid")
+            try assertEqual(reloaded.sortOptionRaw, FileSortOption.sizeDescending.rawValue)
+            try assertEqual(reloaded.notificationsEnabled, false)
+            try assertEqual(reloaded.showMenuBarExtra, false)
+
+            // Favorites, pinned folders, and recently opened MRU.
+            let f1 = DriveFile(id: 1, chatID: 42, telegramMessageID: 1, name: "a.pdf", size: 100, mimeType: "application/pdf", modifiedAt: Foundation.Date())
+            let f2 = DriveFile(id: 2, chatID: 42, telegramMessageID: 2, name: "b.pdf", size: 200, mimeType: "application/pdf", modifiedAt: Foundation.Date())
+            try assertTrue(reloaded.toggleFavorite(for: f1))
+            try assertTrue(reloaded.isFavorite(f1))
+            try assertTrue(!reloaded.toggleFavorite(for: f1))
+            try assertTrue(!reloaded.isFavorite(f1))
+
+            let folderID = UUID()
+            try assertTrue(reloaded.togglePinnedFolder(folderID))
+            try assertTrue(reloaded.isPinnedFolder(folderID))
+
+            reloaded.recordRecentlyOpened(f1)
+            reloaded.recordRecentlyOpened(f2)
+            reloaded.recordRecentlyOpened(f1)
+            try assertEqual(reloaded.recentlyOpenedFileKeys, [AppPreferencesStore.fileKey(for: f1), AppPreferencesStore.fileKey(for: f2)])
+
+            reloaded.clearQuickAccessData()
+            try assertTrue(reloaded.favoriteFileKeys.isEmpty)
+            try assertTrue(reloaded.pinnedFolderIDs.isEmpty)
+            try assertTrue(reloaded.recentlyOpenedFileKeys.isEmpty)
+        }
+
+        await run("Phase 4 | DashboardSummary: aggregates indexed totals, active/failed transfers, and recent limits") {
+            let files = [
+                DriveFile(id: 1, chatID: 42, name: "a.bin", size: 1_000, mimeType: "application/octet-stream", modifiedAt: Foundation.Date()),
+                DriveFile(id: 2, chatID: 42, name: "b.bin", size: 2_500, mimeType: "application/octet-stream", modifiedAt: Foundation.Date())
+            ]
+            let dests = [
+                StorageDestination(chatID: 42, title: "Saved Messages", kind: .savedMessages, isDefault: true),
+                StorageDestination(chatID: -1001, title: "Vault", kind: .privateChannel, isDefault: false)
+            ]
+            let uploads = [
+                UploadTaskRecord(chatID: 42, sourcePath: "/tmp/a", fileName: "a", fileSize: 100, mimeType: "text/plain", status: .inProgress),
+                UploadTaskRecord(chatID: 42, sourcePath: "/tmp/b", fileName: "b", fileSize: 100, mimeType: "text/plain", status: .failed)
+            ]
+            let downloads = [
+                DownloadTaskRecord(chatID: 42, telegramMessageID: 1, telegramFileID: 1, fileName: "c", fileSize: 100, destinationPath: "/tmp/c", status: .queued),
+                DownloadTaskRecord(chatID: 42, telegramMessageID: 2, telegramFileID: 2, fileName: "d", fileSize: 100, destinationPath: "/tmp/d", status: .completed)
+            ]
+            let history = (0..<8).map { i in
+                OperationHistoryEntry(kind: .sync, title: "Sync \(i)", detail: "ok", succeeded: true)
+            }
+
+            let summary = DashboardSummary.build(files: files, destinations: dests, uploads: uploads, downloads: downloads, activity: history, recentLimit: 3)
+            try assertEqual(summary.totalIndexedFiles, 2)
+            try assertEqual(summary.totalIndexedBytes, 3_500)
+            try assertEqual(summary.destinationCount, 2)
+            try assertEqual(summary.activeTransferCount, 2)
+            try assertEqual(summary.failedTransferCount, 1)
+            try assertEqual(summary.recentActivity.count, 3)
+        }
+
+        await run("Phase 4 | TransferMetricsTracker: computes real measurable rates and never fabricates speeds") {
+            let tracker = TransferMetricsTracker(minimumIntervalSeconds: 0.5)
+            let taskID = UUID()
+            let t0 = Foundation.Date(timeIntervalSince1970: 1_000)
+
+            // First sample cannot determine speed.
+            try assertTrue(tracker.recordSample(taskID: taskID, transferredBytes: 0, at: t0) == nil)
+            try assertTrue(tracker.formattedSpeed(for: taskID) == nil)
+
+            // Sub-threshold interval (0.1s) should not fabricate a rate.
+            try assertTrue(tracker.recordSample(taskID: taskID, transferredBytes: 100_000, at: t0.addingTimeInterval(0.1)) == nil)
+
+            // 1.0s elapsed with 1_000_000 bytes -> 1_000_000 B/s.
+            let rate = tracker.recordSample(taskID: taskID, transferredBytes: 1_000_000, at: t0.addingTimeInterval(1.0))
+            try assertEqual(rate, 1_000_000)
+            try assertTrue(tracker.formattedSpeed(for: taskID)?.hasSuffix("/s") == true)
+
+            tracker.clear(taskID: taskID)
+            try assertTrue(tracker.bytesPerSecond(for: taskID) == nil)
+        }
+
+        await run("Phase 4 | Notifications & Navigation: event payloads, safe unbundled delivery, and sections") {
+            let events: [TeleDriveNotificationEvent] = [
+                .uploadCompleted(fileName: "report.pdf"),
+                .downloadCompleted(fileName: "video.mp4"),
+                .uploadFailed(fileName: "big.zip", reason: "Timeout"),
+                .downloadFailed(fileName: "doc.txt", reason: "Revoked"),
+                .connectionLost,
+                .connectionRestored
+            ]
+            for event in events {
+                try assertTrue(!event.title.isEmpty)
+                try assertTrue(!event.body.isEmpty)
+            }
+
+            // Safely no-ops outside an .app bundle (does not crash).
+            let service = MacNotificationService()
+            let allowed = await service.requestPermissionIfNeeded()
+            try assertEqual(allowed, false)
+            await service.deliver(.connectionRestored)
+
+            // Navigation sections include Overview, Favorites, and Transfer Center.
+            try assertTrue(DriveSection.allCases.contains(.dashboard))
+            try assertTrue(DriveSection.allCases.contains(.favorites))
+            try assertTrue(DriveSection.allCases.contains(.transfers))
+        }
+
         print("\nResults: \(passed) passed, \(failed) failed")
         if failed > 0 {
             exit(1)

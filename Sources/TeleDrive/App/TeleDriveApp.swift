@@ -7,7 +7,7 @@ struct TeleDriveApp: App {
     @StateObject private var appModel = AppModel()
 
     var body: some Scene {
-        WindowGroup {
+        WindowGroup("TeleDrive", id: "main") {
             RootView()
                 .environmentObject(appModel)
                 .preferredColorScheme(
@@ -15,7 +15,7 @@ struct TeleDriveApp: App {
                         ? .light
                         : (appModel.themeChoice == "Dark" ? .dark : nil)
                 )
-                .frame(minWidth: 920, minHeight: 620)
+                .frame(minWidth: 960, minHeight: 640)
                 .task {
                     await appModel.bootstrap()
                 }
@@ -23,10 +23,69 @@ struct TeleDriveApp: App {
                     appModel.shutdown()
                 }
         }
+        .defaultSize(width: 1120, height: 720)
         .windowStyle(.titleBar)
         .commands {
             SidebarCommands()
+            ToolbarCommands()
+            CommandGroup(replacing: .newItem) {
+                Button("New Virtual Folder…") {
+                    appModel.triggerNewFolder()
+                }
+                .keyboardShortcut("n", modifiers: [.command])
+                .disabled(!appModel.isConnected)
+            }
+            CommandMenu("TeleDrive") {
+                Button("Upload Files…") {
+                    appModel.presentUploadPanel()
+                }
+                .keyboardShortcut("u", modifiers: [.command])
+                .disabled(!appModel.isConnected)
+
+                Button("Search Files") {
+                    appModel.triggerSearchFocus()
+                }
+                .keyboardShortcut("f", modifiers: [.command])
+
+                Button("Toggle File Inspector") {
+                    appModel.isShowingInspector.toggle()
+                }
+                .keyboardShortcut("i", modifiers: [.command])
+
+                Divider()
+
+                Button("Grid View") {
+                    appModel.viewMode = .grid
+                }
+                .keyboardShortcut("1", modifiers: [.command])
+
+                Button("List View") {
+                    appModel.viewMode = .list
+                }
+                .keyboardShortcut("2", modifiers: [.command])
+
+                Divider()
+
+                Button("Sync with Telegram") {
+                    Task { await appModel.refreshFiles(fullReconcile: true) }
+                }
+                .keyboardShortcut("r", modifiers: [.command])
+                .disabled(!appModel.isConnected || appModel.isSyncing)
+            }
         }
+
+        MenuBarExtra(
+            "TeleDrive",
+            systemImage: appModel.activeUploads.isEmpty && appModel.activeDownloads.isEmpty
+                ? "paperplane.fill"
+                : "arrow.up.arrow.down.circle.fill",
+            isInserted: $appModel.showMenuBarExtra
+        ) {
+            MenuBarExtraView()
+                .environmentObject(appModel)
+        }
+        .menuBarExtraStyle(.window)
+
         Settings {
             SettingsView()
                 .environmentObject(appModel)

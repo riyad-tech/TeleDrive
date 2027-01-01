@@ -20,22 +20,42 @@ public enum SearchScopeMode: String, CaseIterable, Identifiable, Sendable {
 
 @MainActor
 public final class AppModel: ObservableObject {
-    @Published public var selectedSection: DriveSection = .allFiles
-    @Published public var searchText = ""
-    @Published public var searchScopeMode: SearchScopeMode = .currentFolder
-    @Published public var sortOption: FileSortOption = .dateNewest
-    @Published public var typeFilter: FileTypeCategory?
-    @Published public var viewMode: BrowserViewMode = .list
+    @Published public var selectedSection: DriveSection = .dashboard {
+        didSet { refreshVisibleFiles() }
+    }
+    @Published public var searchText = "" {
+        didSet { refreshVisibleFiles() }
+    }
+    @Published public var searchScopeMode: SearchScopeMode = .currentFolder {
+        didSet { refreshVisibleFiles() }
+    }
+    @Published public var sortOption: FileSortOption = .dateNewest {
+        didSet {
+            preferences.sortOptionRaw = sortOption.rawValue
+            refreshVisibleFiles()
+        }
+    }
+    @Published public var typeFilter: FileTypeCategory? {
+        didSet { refreshVisibleFiles() }
+    }
+    @Published public var viewMode: BrowserViewMode = .list {
+        didSet { preferences.viewModeRaw = viewMode.rawValue }
+    }
     @Published public var isShowingInspector = false
     @Published public var isShowingDestinationSheet = false
+    @Published public var focusSearchToken = UUID()
+    @Published public var requestNewFolderToken = UUID()
 
-    @Published public var currentFolderID: UUID?
+    @Published public var currentFolderID: UUID? {
+        didSet { refreshVisibleFiles() }
+    }
     @Published public var selectedFileIDs: Set<DriveFile.ID> = []
     @Published public private(set) var currentFolders: [VirtualFolder] = []
     @Published public private(set) var allFoldersInDestination: [VirtualFolder] = []
     @Published public private(set) var breadcrumbs: [VirtualFolder] = []
 
     @Published public private(set) var files: [DriveFile] = []
+    @Published public private(set) var visibleFiles: [DriveFile] = []
     @Published public private(set) var uploadTasks: [UploadTaskRecord] = []
     @Published public private(set) var downloadTasks: [DownloadTaskRecord] = []
     @Published public private(set) var operationHistory: [OperationHistoryEntry] = []
@@ -43,6 +63,10 @@ public final class AppModel: ObservableObject {
     @Published public private(set) var destinations: [StorageDestination] = []
     @Published public private(set) var isSyncing = false
     @Published public private(set) var lastSyncedAt: Date?
+
+    @Published public private(set) var favoriteFileKeys: Set<String> = []
+    @Published public private(set) var pinnedFolderIDs: Set<UUID> = []
+    @Published public private(set) var recentlyOpenedKeys: [String] = []
 
     @Published public private(set) var authState: TelegramAuthState = .unconfigured
     @Published public private(set) var connectionState: TelegramConnectionState = .disconnected
@@ -52,7 +76,20 @@ public final class AppModel: ObservableObject {
     @Published public var statusMessage = "Connect your Telegram account to get started."
     @Published public var errorBanner: String?
     @Published public var isShowingLogin = false
-    @Published public var themeChoice = "System"
+
+    @Published public var themeChoice: String = "System" {
+        didSet {
+            if let parsed = AppTheme(rawValue: themeChoice) {
+                preferences.theme = parsed
+            }
+        }
+    }
+    @Published public var notificationsEnabled: Bool = true {
+        didSet { preferences.notificationsEnabled = notificationsEnabled }
+    }
+    @Published public var showMenuBarExtra: Bool = true {
+        didSet { preferences.showMenuBarExtra = showMenuBarExtra }
+    }
 
     public let telegram: any TelegramServicing
     public let database: StorageDatabase
@@ -61,13 +98,21 @@ public final class AppModel: ObservableObject {
     public let downloadEngine: DownloadEngine
     public let fileManagerService: FileManagerService
     public let previewCache: PreviewCacheManager
+    public let preferences: AppPreferencesStore
+    public let transferMetrics: TransferMetricsTracker
+    public let notificationService: any UserNotificationDelivering
 
     private var cancellables = Set<AnyCancellable>()
     private var didAutoSyncForSession = false
+    private var previousUploadStatuses: [UUID: TransferStatus] = [:]
+    private var previousDownloadStatuses: [UUID: TransferStatus] = [:]
+    private var previousConnectionState: TelegramConnectionState = .disconnected
 
     public init(
         telegram: (any TelegramServicing & TelegramStorageTransport)? = nil,
-        database: StorageDatabase? = nil
+        database: StorageDatabase? = nil,
+        preferences: AppPreferencesStore = AppPreferencesStore(),
+        notificationService: (any UserNotificationDelivering)? = nil
     ) {
         let resolvedTelegram = telegram ?? TelegramService.shared
         let resolvedDB: StorageDatabase
@@ -83,6 +128,9 @@ public final class AppModel: ObservableObject {
 
         self.telegram = resolvedTelegram
         self.database = resolvedDB
+        self.preferences = preferences
+        self.transferMetrics = TransferMetricsTracker()
+        self.notificationService = notificationService ?? MacNotificationService(preferences: preferences)
         self.storageIndex = TelegramStorageIndex(transport: resolvedTelegram, database: resolvedDB)
         self.uploadEngine = UploadEngine(transport: resolvedTelegram, database: resolvedDB)
         self.downloadEngine = DownloadEngine(transport: resolvedTelegram, database: resolvedDB)
@@ -92,13 +140,25 @@ public final class AppModel: ObservableObject {
             storageIndex: self.storageIndex
         )
         self.previewCache = PreviewCacheManager(transport: resolvedTelegram)
-        self.themeChoice = UserDefaults.standard.string(forKey: "teleDrive.theme") ?? "System"
+
+        // Hydrate persisted preferences.
+        self.themeChoice = preferences.theme.rawValue
+        self.viewMode = BrowserViewMode(rawValue: preferences.viewModeRaw) ?? .list
+        self.sortOption = FileSortOption(rawValue: preferences.sortOptionRaw) ?? .dateNewest
+        self.notificationsEnabled = preferences.notificationsEnabled
+        self.showMenuBarExtra = preferences.showMenuBarExtra
+        self.favoriteFileKeys = preferences.favoriteFileKeys
+        self.pinnedFolderIDs = preferences.pinnedFolderIDs
+        self.recentlyOpenedKeys = preferences.recentlyOpenedFileKeys
+
         self.authState = resolvedTelegram.authState
         self.connectionState = resolvedTelegram.connectionState
+        self.previousConnectionState = resolvedTelegram.connectionState
 
         bindServices()
         applyAuthState(resolvedTelegram.authState)
         reloadFolders()
+        refreshVisibleFiles()
         refreshOperationHistory()
     }
 
@@ -113,7 +173,7 @@ public final class AppModel: ObservableObject {
         telegram.connectionStatePublisher
             .receive(on: DispatchQueue.main)
             .sink { [weak self] state in
-                self?.connectionState = state
+                self?.handleConnectionStateChange(state)
             }
             .store(in: &cancellables)
 
@@ -121,6 +181,7 @@ public final class AppModel: ObservableObject {
             .receive(on: DispatchQueue.main)
             .sink { [weak self] updated in
                 self?.files = updated
+                self?.refreshVisibleFiles()
             }
             .store(in: &cancellables)
 
@@ -129,6 +190,7 @@ public final class AppModel: ObservableObject {
             .sink { [weak self] dest in
                 self?.storageDestination = dest
                 self?.reloadFolders()
+                self?.refreshVisibleFiles()
             }
             .store(in: &cancellables)
 
@@ -156,18 +218,78 @@ public final class AppModel: ObservableObject {
         uploadEngine.$tasks
             .receive(on: DispatchQueue.main)
             .sink { [weak self] tasks in
-                self?.uploadTasks = tasks
-                self?.refreshOperationHistory()
+                self?.handleUploadTasksUpdate(tasks)
             }
             .store(in: &cancellables)
 
         downloadEngine.$tasks
             .receive(on: DispatchQueue.main)
             .sink { [weak self] tasks in
-                self?.downloadTasks = tasks
-                self?.refreshOperationHistory()
+                self?.handleDownloadTasksUpdate(tasks)
             }
             .store(in: &cancellables)
+    }
+
+    private func handleConnectionStateChange(_ state: TelegramConnectionState) {
+        let prev = previousConnectionState
+        previousConnectionState = state
+        connectionState = state
+
+        if isConnected {
+            if prev == .ready && (state == .waitingForNetwork || state == .disconnected) {
+                Task { await notificationService.deliver(.connectionLost) }
+            } else if (prev == .waitingForNetwork || prev == .disconnected) && state == .ready {
+                Task { await notificationService.deliver(.connectionRestored) }
+            }
+        }
+    }
+
+    private func handleUploadTasksUpdate(_ tasks: [UploadTaskRecord]) {
+        for task in tasks {
+            if task.status == .inProgress {
+                transferMetrics.recordSample(taskID: task.id, transferredBytes: task.bytesUploaded)
+            } else if task.status.isTerminal {
+                transferMetrics.clear(taskID: task.id)
+            }
+
+            let prev = previousUploadStatuses[task.id]
+            if prev != task.status {
+                if task.status == .completed && prev == .inProgress {
+                    Task { await notificationService.deliver(.uploadCompleted(fileName: task.fileName)) }
+                } else if task.status == .failed && prev == .inProgress {
+                    Task { await notificationService.deliver(.uploadFailed(fileName: task.fileName, reason: task.lastError ?? "Unknown error")) }
+                }
+            }
+            previousUploadStatuses[task.id] = task.status
+        }
+        uploadTasks = tasks
+        refreshOperationHistory()
+    }
+
+    private func handleDownloadTasksUpdate(_ tasks: [DownloadTaskRecord]) {
+        for task in tasks {
+            if task.status == .inProgress {
+                transferMetrics.recordSample(taskID: task.id, transferredBytes: task.bytesDownloaded)
+            } else if task.status.isTerminal {
+                transferMetrics.clear(taskID: task.id)
+            }
+
+            let prev = previousDownloadStatuses[task.id]
+            if prev != task.status {
+                if task.status == .completed && prev == .inProgress {
+                    Task { await notificationService.deliver(.downloadCompleted(fileName: task.fileName)) }
+                } else if task.status == .failed && prev == .inProgress {
+                    Task { await notificationService.deliver(.downloadFailed(fileName: task.fileName, reason: task.lastError ?? "Unknown error")) }
+                }
+            }
+            previousDownloadStatuses[task.id] = task.status
+        }
+        downloadTasks = tasks
+        refreshOperationHistory()
+    }
+
+    public func formattedSpeed(for taskID: UUID) -> String? {
+        transferMetrics.formattedSpeed(for: taskID)
     }
 
     private func applyAuthState(_ state: TelegramAuthState) {
@@ -181,6 +303,7 @@ public final class AppModel: ObservableObject {
             if !didAutoSyncForSession {
                 didAutoSyncForSession = true
                 Task {
+                    _ = await notificationService.requestPermissionIfNeeded()
                     await refreshFiles(fullReconcile: false)
                     uploadEngine.scheduleQueueProcessing()
                 }
@@ -228,9 +351,9 @@ public final class AppModel: ObservableObject {
         }
     }
 
-    // MARK: - Query-Powered Visible Files
+    // MARK: - Memoized Query Execution
 
-    public var visibleFiles: [DriveFile] {
+    public func refreshVisibleFiles() {
         let activeChatID = storageDestination?.chatID
         let scope: FileSearchScope
         switch selectedSection {
@@ -247,13 +370,13 @@ public final class AppModel: ObservableObject {
             } else {
                 scope = .allDestinations
             }
-        case .recent, .largeFiles, .duplicates:
+        case .recent, .favorites, .largeFiles, .duplicates:
             if let activeChatID, searchScopeMode != .allDestinations {
                 scope = .currentDestination(chatID: activeChatID)
             } else {
                 scope = .allDestinations
             }
-        case .uploads, .downloads, .activity:
+        case .dashboard, .transfers, .activity:
             scope = activeChatID.map { .currentDestination(chatID: $0) } ?? .allDestinations
         }
 
@@ -272,7 +395,23 @@ public final class AppModel: ObservableObject {
             sort: sortOption,
             scope: scope
         )
-        return (try? fileManagerService.search(query)) ?? []
+        var results = (try? fileManagerService.search(query)) ?? []
+        if selectedSection == .favorites {
+            results = results.filter { favoriteFileKeys.contains(AppPreferencesStore.fileKey(for: $0)) }
+        }
+        visibleFiles = results
+    }
+
+    // MARK: - Dashboard, Quick Access & Computed Views
+
+    public var dashboardSummary: DashboardSummary {
+        DashboardSummary.build(
+            files: files,
+            destinations: destinations,
+            uploads: uploadTasks,
+            downloads: downloadTasks,
+            activity: operationHistory
+        )
     }
 
     public var visibleFolders: [VirtualFolder] {
@@ -284,16 +423,25 @@ public final class AppModel: ObservableObject {
         return currentFolders.filter { $0.name.localizedCaseInsensitiveContains(trimmed) }
     }
 
+    public var pinnedFolders: [VirtualFolder] {
+        allFoldersInDestination.filter { pinnedFolderIDs.contains($0.id) }
+    }
+
+    public var recentlyOpenedFiles: [DriveFile] {
+        let byKey = Dictionary(uniqueKeysWithValues: files.map { (AppPreferencesStore.fileKey(for: $0), $0) })
+        return recentlyOpenedKeys.compactMap { byKey[$0] }
+    }
+
+    public var recentFilesForMenuBar: [DriveFile] {
+        Array(files.sorted(by: { $0.modifiedAt > $1.modifiedAt }).prefix(5))
+    }
+
     public var selectedFiles: [DriveFile] {
-        let visible = visibleFiles
-        return visible.filter { selectedFileIDs.contains($0.id) }
+        visibleFiles.filter { selectedFileIDs.contains($0.id) }
     }
 
     public var inspectedFile: DriveFile? {
-        if let firstSelected = selectedFiles.first {
-            return firstSelected
-        }
-        return nil
+        selectedFiles.first
     }
 
     public var totalStoredBytes: Int64 {
@@ -318,6 +466,46 @@ public final class AppModel: ObservableObject {
 
     public var failedDownloads: [DownloadTaskRecord] {
         downloadTasks.filter { $0.status == .failed }
+    }
+
+    // MARK: - Quick Access Actions
+
+    public func toggleFavorite(_ file: DriveFile) {
+        let isFav = preferences.toggleFavorite(for: file)
+        favoriteFileKeys = preferences.favoriteFileKeys
+        statusMessage = isFav ? "Added \"\(file.effectiveName)\" to Favorites." : "Removed \"\(file.effectiveName)\" from Favorites."
+        if selectedSection == .favorites {
+            refreshVisibleFiles()
+        }
+    }
+
+    public func isFavorite(_ file: DriveFile) -> Bool {
+        favoriteFileKeys.contains(AppPreferencesStore.fileKey(for: file))
+    }
+
+    public func togglePinFolder(_ folder: VirtualFolder) {
+        let pinned = preferences.togglePinnedFolder(folder.id)
+        pinnedFolderIDs = preferences.pinnedFolderIDs
+        statusMessage = pinned ? "Pinned folder \"\(folder.name)\"." : "Unpinned folder \"\(folder.name)\"."
+    }
+
+    public func isPinnedFolder(_ folder: VirtualFolder) -> Bool {
+        pinnedFolderIDs.contains(folder.id)
+    }
+
+    public func triggerSearchFocus() {
+        if selectedSection == .dashboard || selectedSection == .transfers || selectedSection == .activity {
+            selectedSection = .allFiles
+        }
+        focusSearchToken = UUID()
+    }
+
+    public func triggerNewFolder() {
+        guard isConnected else { return }
+        if selectedSection != .allFiles {
+            selectedSection = .allFiles
+        }
+        requestNewFolderToken = UUID()
     }
 
     // MARK: - Folder Navigation & CRUD
@@ -366,9 +554,14 @@ public final class AppModel: ObservableObject {
             if currentFolderID == folder.id {
                 currentFolderID = folder.parentID
             }
+            if pinnedFolderIDs.contains(folder.id) {
+                _ = preferences.togglePinnedFolder(folder.id)
+                pinnedFolderIDs = preferences.pinnedFolderIDs
+            }
             try fileManagerService.deleteFolder(id: folder.id)
             reloadFolders()
             storageIndex.loadCachedState()
+            refreshVisibleFiles()
             statusMessage = "Deleted folder \"\(folder.name)\". Contained files moved up."
         } catch {
             errorBanner = error.localizedDescription
@@ -393,6 +586,7 @@ public final class AppModel: ObservableObject {
                 messageID: file.telegramMessageID,
                 displayName: newDisplayName
             )
+            refreshVisibleFiles()
             statusMessage = "Updated local display name to \"\(newDisplayName)\"."
         } catch {
             errorBanner = error.localizedDescription
@@ -412,6 +606,7 @@ public final class AppModel: ObservableObject {
             }
             selectedFileIDs.removeAll()
             reloadFolders()
+            refreshVisibleFiles()
             statusMessage = "Moved \(filesToMove.count) file(s)."
         } catch {
             errorBanner = error.localizedDescription
@@ -430,6 +625,7 @@ public final class AppModel: ObservableObject {
                 )
             }
             selectedFileIDs.removeAll()
+            refreshVisibleFiles()
             refreshOperationHistory()
             statusMessage = "Deleted \(filesToDelete.count) file(s) from Telegram."
         } catch {
@@ -441,6 +637,9 @@ public final class AppModel: ObservableObject {
 
     public func previewFile(_ file: DriveFile) {
         errorBanner = nil
+        preferences.recordRecentlyOpened(file)
+        recentlyOpenedKeys = preferences.recentlyOpenedFileKeys
+
         Task {
             do {
                 statusMessage = "Preparing Quick Look preview for \(file.effectiveName)…"
@@ -467,6 +666,7 @@ public final class AppModel: ObservableObject {
             currentFolderID = nil
             selectedFileIDs.removeAll()
             reloadFolders()
+            refreshVisibleFiles()
             statusMessage = "Switched to \(dest.title)."
             Task { await refreshFiles(fullReconcile: false) }
         } catch {
@@ -480,6 +680,7 @@ public final class AppModel: ObservableObject {
             currentFolderID = nil
             selectedFileIDs.removeAll()
             reloadFolders()
+            refreshVisibleFiles()
             statusMessage = "Added storage channel \"\(dest.title)\"."
             Task { await refreshFiles(fullReconcile: false) }
         } catch {
@@ -493,6 +694,7 @@ public final class AppModel: ObservableObject {
         currentFolderID = nil
         selectedFileIDs.removeAll()
         reloadFolders()
+        refreshVisibleFiles()
         statusMessage = "Created private storage channel \"\(created.title)\"."
         return created
     }
@@ -503,6 +705,7 @@ public final class AppModel: ObservableObject {
             currentFolderID = nil
             selectedFileIDs.removeAll()
             reloadFolders()
+            refreshVisibleFiles()
             statusMessage = "Removed \"\(dest.title)\" from TeleDrive (remote Telegram messages were not deleted)."
         } catch {
             errorBanner = error.localizedDescription
@@ -550,13 +753,20 @@ public final class AppModel: ObservableObject {
         downloadEngine.resetLocalQueue()
         storageIndex.resetLocalIndex()
         previewCache.clearCache()
+        transferMetrics.clearAll()
+        preferences.clearQuickAccessData()
         try? database.clearAllUserData()
+
         files = []
+        visibleFiles = []
         currentFolders = []
         allFoldersInDestination = []
         breadcrumbs = []
         currentFolderID = nil
         selectedFileIDs.removeAll()
+        favoriteFileKeys = []
+        pinnedFolderIDs = []
+        recentlyOpenedKeys = []
         uploadTasks = []
         downloadTasks = []
         operationHistory = []
@@ -698,6 +908,7 @@ public final class AppModel: ObservableObject {
         do {
             let synced = try await storageIndex.sync(fullReconcile: fullReconcile)
             reloadFolders()
+            refreshVisibleFiles()
             statusMessage = "\(synced.count) files synced from \(storageDestination?.title ?? "Telegram")."
             refreshOperationHistory()
         } catch {

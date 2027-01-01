@@ -4,6 +4,7 @@ import UniformTypeIdentifiers
 
 struct FileBrowserView: View {
     @EnvironmentObject private var model: AppModel
+    @FocusState private var isSearchFocused: Bool
     @State private var isDropTargeted = false
 
     // Modal state for folders & files
@@ -84,17 +85,18 @@ struct FileBrowserView: View {
         .onDrop(of: [.fileURL], isTargeted: $isDropTargeted) { providers in
             handleExternalFileDrop(providers: providers)
         }
-        // Native Quick Look Spacebar shortcut
+        // Native Quick Look Spacebar shortcut & focus triggers
         .background {
             Button("") { model.previewSelectedFiles() }
                 .keyboardShortcut(.space, modifiers: [])
                 .hidden()
-            Button("") {
-                newFolderName = ""
-                isShowingNewFolderSheet = true
-            }
-            .keyboardShortcut("n", modifiers: [.command, .shift])
-            .hidden()
+        }
+        .onChange(of: model.focusSearchToken) { _, _ in
+            isSearchFocused = true
+        }
+        .onChange(of: model.requestNewFolderToken) { _, _ in
+            newFolderName = ""
+            isShowingNewFolderSheet = true
         }
         .sheet(isPresented: $isShowingNewFolderSheet) {
             namePromptSheet(
@@ -181,7 +183,9 @@ struct FileBrowserView: View {
 
             TextField("Search name, extension, type…", text: $model.searchText)
                 .textFieldStyle(.roundedBorder)
+                .focused($isSearchFocused)
                 .frame(width: 210)
+                .accessibilityLabel("Search files")
         }
         .padding(.horizontal, 20)
         .padding(.top, 16)
@@ -554,6 +558,9 @@ struct FileBrowserView: View {
     @ViewBuilder
     private func folderContextMenu(_ folder: VirtualFolder) -> some View {
         Button("Open") { model.openFolder(folder.id) }
+        Button(model.isPinnedFolder(folder) ? "Unpin Folder" : "Pin Folder to Sidebar") {
+            model.togglePinFolder(folder)
+        }
         Button("Rename Folder…") {
             renameFolderText = folder.name
             folderToRename = folder
@@ -571,6 +578,9 @@ struct FileBrowserView: View {
             : [file]
 
         Button("Quick Look") { model.previewFile(file) }
+        Button(model.isFavorite(file) ? "Remove from Favorites" : "Add to Favorites") {
+            model.toggleFavorite(file)
+        }
         Button("Download to Downloads") { model.downloadToDownloadsFolder(file) }
         Button("Save As…") { model.presentSaveAsPanel(for: file) }
         Divider()
@@ -658,7 +668,7 @@ struct FileBrowserView: View {
             Image(systemName: "arrow.up.circle.badge.exclamationmark").foregroundStyle(.orange)
             Text("\(model.failedUploads.count) upload(s) failed.").font(.caption.weight(.medium))
             Spacer()
-            Button("View & Retry") { model.selectedSection = .uploads }
+            Button("View & Retry") { model.selectedSection = .transfers }
                 .buttonStyle(.bordered)
                 .controlSize(.small)
         }

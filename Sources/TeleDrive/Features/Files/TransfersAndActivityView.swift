@@ -1,24 +1,60 @@
 import SwiftUI
 import TeleDriveCore
 
-struct UploadsQueueView: View {
+enum TransferCenterFilter: String, CaseIterable, Identifiable {
+    case all = "All"
+    case active = "Active"
+    case uploads = "Uploads"
+    case downloads = "Downloads"
+    case failed = "Failed"
+    case completed = "Completed"
+
+    var id: String { rawValue }
+}
+
+struct TransferCenterView: View {
     @EnvironmentObject private var model: AppModel
+    @State private var filter: TransferCenterFilter = .all
+
+    private var filteredUploads: [UploadTaskRecord] {
+        switch filter {
+        case .all, .uploads: return model.uploadTasks
+        case .active: return model.uploadTasks.filter { $0.status.isActive }
+        case .downloads: return []
+        case .failed: return model.uploadTasks.filter { $0.status == .failed }
+        case .completed: return model.uploadTasks.filter { $0.status == .completed }
+        }
+    }
+
+    private var filteredDownloads: [DownloadTaskRecord] {
+        switch filter {
+        case .all, .downloads: return model.downloadTasks
+        case .active: return model.downloadTasks.filter { $0.status.isActive }
+        case .uploads: return []
+        case .failed: return model.downloadTasks.filter { $0.status == .failed }
+        case .completed: return model.downloadTasks.filter { $0.status == .completed }
+        }
+    }
 
     var body: some View {
         VStack(spacing: 0) {
             HStack {
                 VStack(alignment: .leading, spacing: 4) {
-                    Text("Uploads").font(.largeTitle.bold())
-                    Text("Files queued and uploaded to \(model.storageDestination?.title ?? "Saved Messages")")
+                    Text("Transfer Center").font(.largeTitle.bold())
+                    Text("\(model.activeUploads.count + model.activeDownloads.count) active • \(model.failedUploads.count + model.failedDownloads.count) failed")
                         .font(.subheadline)
                         .foregroundStyle(.secondary)
                 }
                 Spacer()
                 Button("Clear Completed") {
                     model.uploadEngine.clearCompletedUploads()
+                    model.downloadEngine.clearCompletedDownloads()
                 }
                 .buttonStyle(.bordered)
-                .disabled(!model.uploadTasks.contains(where: { $0.status == .completed }))
+                .disabled(
+                    !model.uploadTasks.contains(where: { $0.status == .completed }) &&
+                    !model.downloadTasks.contains(where: { $0.status == .completed })
+                )
 
                 Button("Upload Files…") {
                     model.presentUploadPanel()
@@ -28,24 +64,49 @@ struct UploadsQueueView: View {
             }
             .padding(.horizontal, 24)
             .padding(.top, 20)
-            .padding(.bottom, 14)
+            .padding(.bottom, 12)
 
-            if model.uploadTasks.isEmpty {
+            Picker("Filter", selection: $filter) {
+                ForEach(TransferCenterFilter.allCases) { item in
+                    Text(item.rawValue).tag(item)
+                }
+            }
+            .pickerStyle(.segmented)
+            .padding(.horizontal, 24)
+            .padding(.bottom, 12)
+
+            if filteredUploads.isEmpty && filteredDownloads.isEmpty {
                 ContentUnavailableView {
-                    Label("No uploads", systemImage: "arrow.up.circle")
+                    Label("No transfers", systemImage: "arrow.up.arrow.down.circle")
                 } description: {
-                    Text("Upload files from the toolbar or drag them onto All Files.")
+                    Text(filter == .all
+                        ? "Upload files or download items from Telegram to monitor live progress here."
+                        : "No transfers match the \"\(filter.rawValue)\" filter.")
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
-                List(model.uploadTasks) { task in
-                    UploadTaskRow(task: task)
-                        .padding(.vertical, 4)
+                List {
+                    if !filteredUploads.isEmpty {
+                        Section("Uploads (\(filteredUploads.count))") {
+                            ForEach(filteredUploads) { task in
+                                UploadTaskRow(task: task)
+                                    .padding(.vertical, 4)
+                            }
+                        }
+                    }
+                    if !filteredDownloads.isEmpty {
+                        Section("Downloads (\(filteredDownloads.count))") {
+                            ForEach(filteredDownloads) { task in
+                                DownloadTaskRow(task: task)
+                                    .padding(.vertical, 4)
+                            }
+                        }
+                    }
                 }
                 .listStyle(.inset)
             }
         }
-        .background(Color(nsColor: .windowBackgroundColor))
+        .background(TeleDriveTheme.Colors.windowBackground)
     }
 }
 
@@ -60,9 +121,15 @@ private struct UploadTaskRow: View {
                     .foregroundStyle(statusColor)
                 VStack(alignment: .leading, spacing: 2) {
                     Text(task.fileName).font(.headline).lineLimit(1)
-                    Text("\(ByteCountFormatter.string(fromByteCount: task.fileSize, countStyle: .file)) • \(task.status.displayLabel)")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
+                    HStack(spacing: 6) {
+                        Text("\(ByteCountFormatter.string(fromByteCount: task.fileSize, countStyle: .file)) • \(task.status.displayLabel)")
+                        if task.status == .inProgress, let speed = model.formattedSpeed(for: task.id) {
+                            Text("• \(speed)")
+                                .monospacedDigit()
+                        }
+                    }
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
                 }
                 Spacer()
                 actionButtons
@@ -80,11 +147,13 @@ private struct UploadTaskRow: View {
             }
 
             if let error = task.lastError, !error.isEmpty {
-                Text(error)
+                Label(error, systemImage: "exclamationmark.triangle")
                     .font(.caption)
                     .foregroundStyle(.red)
             }
         }
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel("Upload \(task.fileName), \(task.status.displayLabel)")
     }
 
     @ViewBuilder
@@ -131,48 +200,6 @@ private struct UploadTaskRow: View {
     }
 }
 
-struct DownloadsQueueView: View {
-    @EnvironmentObject private var model: AppModel
-
-    var body: some View {
-        VStack(spacing: 0) {
-            HStack {
-                VStack(alignment: .leading, spacing: 4) {
-                    Text("Downloads").font(.largeTitle.bold())
-                    Text("Files downloaded from Telegram to your Mac")
-                        .font(.subheadline)
-                        .foregroundStyle(.secondary)
-                }
-                Spacer()
-                Button("Clear Completed") {
-                    model.downloadEngine.clearCompletedDownloads()
-                }
-                .buttonStyle(.bordered)
-                .disabled(!model.downloadTasks.contains(where: { $0.status == .completed }))
-            }
-            .padding(.horizontal, 24)
-            .padding(.top, 20)
-            .padding(.bottom, 14)
-
-            if model.downloadTasks.isEmpty {
-                ContentUnavailableView {
-                    Label("No downloads", systemImage: "arrow.down.circle")
-                } description: {
-                    Text("Select a file in All Files to download it to ~/Downloads or save it anywhere.")
-                }
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-            } else {
-                List(model.downloadTasks) { task in
-                    DownloadTaskRow(task: task)
-                        .padding(.vertical, 4)
-                }
-                .listStyle(.inset)
-            }
-        }
-        .background(Color(nsColor: .windowBackgroundColor))
-    }
-}
-
 private struct DownloadTaskRow: View {
     @EnvironmentObject private var model: AppModel
     let task: DownloadTaskRecord
@@ -184,9 +211,15 @@ private struct DownloadTaskRow: View {
                     .foregroundStyle(statusColor)
                 VStack(alignment: .leading, spacing: 2) {
                     Text(task.fileName).font(.headline).lineLimit(1)
-                    Text("\(ByteCountFormatter.string(fromByteCount: task.fileSize, countStyle: .file)) • \(task.status.displayLabel)")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
+                    HStack(spacing: 6) {
+                        Text("\(ByteCountFormatter.string(fromByteCount: task.fileSize, countStyle: .file)) • \(task.status.displayLabel)")
+                        if task.status == .inProgress, let speed = model.formattedSpeed(for: task.id) {
+                            Text("• \(speed)")
+                                .monospacedDigit()
+                        }
+                    }
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
                 }
                 Spacer()
                 HStack(spacing: 8) {
@@ -226,11 +259,13 @@ private struct DownloadTaskRow: View {
             }
 
             if let error = task.lastError, !error.isEmpty {
-                Text(error)
+                Label(error, systemImage: "exclamationmark.triangle")
                     .font(.caption)
                     .foregroundStyle(.red)
             }
         }
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel("Download \(task.fileName), \(task.status.displayLabel)")
     }
 
     private var statusIcon: String {
@@ -313,6 +348,6 @@ struct StorageActivityView: View {
                 .listStyle(.inset)
             }
         }
-        .background(Color(nsColor: .windowBackgroundColor))
+        .background(TeleDriveTheme.Colors.windowBackground)
     }
 }

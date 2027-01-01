@@ -38,6 +38,25 @@ public final class QuickLookPresenter: NSObject, QLPreviewPanelDataSource, QLPre
     }
 }
 
+/// In-memory thumbnail cache to avoid regenerating `QLThumbnailGenerator` bitmaps during grid scrolling.
+@MainActor
+private final class ThumbnailMemoryCache {
+    static let shared = ThumbnailMemoryCache()
+    private let cache: NSCache<NSString, NSImage> = {
+        let c = NSCache<NSString, NSImage>()
+        c.countLimit = 200
+        return c
+    }()
+
+    func image(forKey key: String) -> NSImage? {
+        cache.object(forKey: key as NSString)
+    }
+
+    func store(_ image: NSImage, forKey key: String) {
+        cache.setObject(image, forKey: key as NSString)
+    }
+}
+
 /// Renders a native macOS Quick Look thumbnail when a local/cached file is available, falling back cleanly to an SF Symbol.
 struct FileThumbnailView: View {
     let file: DriveFile
@@ -62,6 +81,7 @@ struct FileThumbnailView: View {
             }
         }
         .frame(width: size, height: size)
+        .accessibilityHidden(true)
         .task(id: cachedURL) {
             await loadThumbnail()
         }
@@ -70,6 +90,11 @@ struct FileThumbnailView: View {
     private func loadThumbnail() async {
         guard let url = cachedURL else {
             thumbnail = nil
+            return
+        }
+        let cacheKey = "\(url.path)_\(Int(size))"
+        if let hit = ThumbnailMemoryCache.shared.image(forKey: cacheKey) {
+            thumbnail = hit
             return
         }
         let scale = NSScreen.main?.backingScaleFactor ?? 2.0
@@ -83,6 +108,9 @@ struct FileThumbnailView: View {
             QLThumbnailGenerator.shared.generateBestRepresentation(for: request) { rep, _ in
                 continuation.resume(returning: rep?.nsImage)
             }
+        }
+        if let image {
+            ThumbnailMemoryCache.shared.store(image, forKey: cacheKey)
         }
         thumbnail = image
     }

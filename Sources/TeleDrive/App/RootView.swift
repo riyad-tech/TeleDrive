@@ -3,41 +3,53 @@ import TeleDriveCore
 
 struct RootView: View {
     @EnvironmentObject private var model: AppModel
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var destinationToRemove: StorageDestination?
+    @State private var columnVisibility: NavigationSplitViewVisibility = .all
 
     var body: some View {
-        NavigationSplitView {
+        NavigationSplitView(columnVisibility: $columnVisibility) {
             sidebar
-                .navigationSplitViewColumnWidth(min: 210, ideal: 240)
+                .navigationSplitViewColumnWidth(min: 215, ideal: 245, max: 320)
         } detail: {
             detailContent
         }
-        .toolbar {
-            ToolbarItemGroup(placement: .primaryAction) {
+        .toolbar(id: "TeleDriveMainToolbar") {
+            ToolbarItem(id: "inspector", placement: .primaryAction) {
                 Button {
-                    model.isShowingInspector.toggle()
+                    if reduceMotion {
+                        model.isShowingInspector.toggle()
+                    } else {
+                        withAnimation(.easeInOut(duration: 0.18)) {
+                            model.isShowingInspector.toggle()
+                        }
+                    }
                 } label: {
                     Label("Inspector", systemImage: "sidebar.right")
                 }
-                .keyboardShortcut("i", modifiers: [.command])
                 .help("Toggle File Inspector (⌘I)")
+                .accessibilityLabel("Toggle File Inspector")
+            }
 
+            ToolbarItem(id: "sync", placement: .primaryAction) {
                 Button {
                     Task { await model.refreshFiles(fullReconcile: true) }
                 } label: {
                     Label("Sync", systemImage: "arrow.clockwise")
                 }
-                .keyboardShortcut("r", modifiers: [.command])
                 .help("Synchronize storage with Telegram (⌘R)")
+                .accessibilityLabel("Synchronize with Telegram")
                 .disabled(!model.isConnected || model.isSyncing)
+            }
 
+            ToolbarItem(id: "upload", placement: .primaryAction) {
                 Button {
                     model.presentUploadPanel()
                 } label: {
                     Label("Upload", systemImage: "arrow.up.doc")
                 }
-                .keyboardShortcut("u", modifiers: [.command])
                 .help("Upload files to Telegram (⌘U)")
+                .accessibilityLabel("Upload Files")
                 .disabled(!model.isConnected)
             }
         }
@@ -73,12 +85,12 @@ struct RootView: View {
     @ViewBuilder
     private var detailContent: some View {
         switch model.selectedSection {
-        case .allFiles, .recent, .largeFiles, .duplicates:
+        case .dashboard:
+            DashboardView()
+        case .allFiles, .recent, .favorites, .largeFiles, .duplicates:
             FileBrowserView()
-        case .uploads:
-            UploadsQueueView()
-        case .downloads:
-            DownloadsQueueView()
+        case .transfers:
+            TransferCenterView()
         case .activity:
             StorageActivityView()
         }
@@ -95,10 +107,10 @@ struct RootView: View {
 
     private func badgeCount(for section: DriveSection) -> Int {
         switch section {
-        case .uploads:
-            return model.activeUploads.count + model.failedUploads.count
-        case .downloads:
-            return model.activeDownloads.count + model.failedDownloads.count
+        case .transfers:
+            return model.activeUploads.count + model.activeDownloads.count + model.failedUploads.count + model.failedDownloads.count
+        case .favorites:
+            return model.favoriteFileKeys.count
         default:
             return 0
         }
@@ -151,13 +163,44 @@ struct RootView: View {
                                 .padding(.vertical, 6)
                                 .padding(.horizontal, 10)
                                 .background(
-                                    model.selectedSection == section ? Color.accentColor.opacity(0.13) : .clear,
+                                    model.selectedSection == section ? TeleDriveTheme.Colors.accentTint : .clear,
                                     in: RoundedRectangle(cornerRadius: 8)
                                 )
                                 .contentShape(Rectangle())
                             }
                             .buttonStyle(.plain)
                             .foregroundStyle(model.selectedSection == section ? Color.accentColor : .primary)
+                            .accessibilityLabel(section.rawValue)
+                            .accessibilityValue(count > 0 ? "\(count) items" : "")
+                        }
+                    }
+
+                    // Pinned Folders Quick Access
+                    if model.isConnected && !model.pinnedFolders.isEmpty {
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text("PINNED FOLDERS")
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(.tertiary)
+                                .padding(.leading, 10)
+
+                            ForEach(model.pinnedFolders) { folder in
+                                Button {
+                                    model.selectedSection = .allFiles
+                                    model.openFolder(folder.id)
+                                } label: {
+                                    Label(folder.name, systemImage: "pin.fill")
+                                        .font(.callout)
+                                        .lineLimit(1)
+                                        .frame(maxWidth: .infinity, alignment: .leading)
+                                        .padding(.vertical, 5)
+                                        .padding(.horizontal, 10)
+                                        .contentShape(Rectangle())
+                                }
+                                .buttonStyle(.plain)
+                                .contextMenu {
+                                    Button("Unpin Folder") { model.togglePinFolder(folder) }
+                                }
+                            }
                         }
                     }
 
@@ -178,6 +221,7 @@ struct RootView: View {
                                 }
                                 .buttonStyle(.plain)
                                 .help("Add or create private storage channel")
+                                .accessibilityLabel("Add Private Storage Channel")
                             }
                             .padding(.horizontal, 10)
 
@@ -223,25 +267,25 @@ struct RootView: View {
 
                         // Overview
                         VStack(alignment: .leading, spacing: 4) {
-                            Text("OVERVIEW")
+                            Text("INDEXED STORAGE")
                                 .font(.caption2.weight(.semibold))
                                 .foregroundStyle(.tertiary)
                                 .padding(.leading, 10)
                             VStack(alignment: .leading, spacing: 4) {
                                 HStack {
-                                    Text("Indexed files").foregroundStyle(.secondary)
+                                    Text("Files").foregroundStyle(.secondary)
                                     Spacer()
                                     Text("\(model.files.count)").monospacedDigit()
                                 }
                                 HStack {
-                                    Text("Total size").foregroundStyle(.secondary)
+                                    Text("Indexed size").foregroundStyle(.secondary)
                                     Spacer()
                                     Text(model.formattedTotalStoredSize).monospacedDigit()
                                 }
                             }
                             .font(.caption)
                             .padding(10)
-                            .background(Color(nsColor: .controlBackgroundColor).opacity(0.6), in: RoundedRectangle(cornerRadius: 8))
+                            .background(TeleDriveTheme.Colors.subtleFill, in: RoundedRectangle(cornerRadius: 8))
                         }
                     }
                 }

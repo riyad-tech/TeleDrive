@@ -147,24 +147,26 @@ public struct VirtualFolder: Identifiable, Hashable, Codable, Sendable {
 }
 
 public enum DriveSection: String, CaseIterable, Identifiable, Sendable {
+    case dashboard = "Overview"
     case allFiles = "All Files"
     case recent = "Recent"
+    case favorites = "Favorites"
     case largeFiles = "Large Files"
     case duplicates = "Duplicates"
-    case uploads = "Uploads"
-    case downloads = "Downloads"
+    case transfers = "Transfer Center"
     case activity = "Activity"
 
     public var id: String { rawValue }
 
     public var icon: String {
         switch self {
+        case .dashboard: "square.grid.2x2"
         case .allFiles: "folder.fill"
         case .recent: "clock"
+        case .favorites: "star"
         case .largeFiles: "externaldrive.fill"
         case .duplicates: "doc.on.doc"
-        case .uploads: "arrow.up.circle"
-        case .downloads: "arrow.down.circle"
+        case .transfers: "arrow.up.arrow.down.circle"
         case .activity: "list.bullet.rectangle"
         }
     }

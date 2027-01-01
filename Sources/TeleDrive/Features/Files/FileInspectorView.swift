@@ -92,6 +92,15 @@ struct FileInspectorView: View {
                 Divider()
 
                 VStack(alignment: .leading, spacing: 8) {
+                    Button { model.toggleFavorite(file) } label: {
+                        Label(
+                            model.isFavorite(file) ? "Remove from Favorites" : "Add to Favorites",
+                            systemImage: model.isFavorite(file) ? "star.slash" : "star"
+                        )
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                    .buttonStyle(.bordered)
+
                     Button { onRename(file) } label: {
                         Label("Rename Display Name…", systemImage: "pencil")
                             .frame(maxWidth: .infinity, alignment: .leading)
