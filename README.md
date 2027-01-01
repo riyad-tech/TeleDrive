@@ -1,122 +1,134 @@
-# TeleDrive for macOS
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="Sources/TeleDrive/Resources/Brand/TeleDrive-Logo-Dark.svg" />
+    <source media="(prefers-color-scheme: light)" srcset="Sources/TeleDrive/Resources/Brand/TeleDrive-Logo-Light.svg" />
+    <img alt="TeleDrive" src="Sources/TeleDrive/Resources/Brand/TeleDrive-Logo-Light.svg" width="256" />
+  </picture>
+</p>
 
-A native **Swift 6 + SwiftUI** macOS personal cloud storage application backed by **Telegram's official TDLib (1.8.71)** and **SQLite**.
+<h3 align="center">Native macOS cloud storage powered by Telegram, built with Swift 6 and SwiftUI.</h3>
 
-**Current release: `v1.0.0` (Universal Binary: Apple Silicon `arm64` + Intel `x86_64`).**
-
-> **Distribution Notice:** TeleDrive `v1.0.0` is **ad-hoc signed** and **NOT notarized by Apple**. On first launch, right-click `TeleDrive.app` → **Open** → **Open**.
+<p align="center">
+  <strong>Developed by Riyad Hasan</strong> · macOS 14+ · Universal Binary (Apple Silicon <code>arm64</code> &amp; Intel <code>x86_64</code>)
+</p>
 
 ---
 
 ## Overview
 
-TeleDrive turns your Telegram Saved Messages and private Telegram channels into a fast, native macOS file library — with nested virtual folders, instant SQLite-indexed search, native Quick Look previews, a unified Transfer Center, Menu Bar Extra, Keychain-backed credential security, and online SQLite backup/restore.
+**TeleDrive** is a native macOS desktop application that turns your Telegram **Saved Messages** and private Telegram channels into an organized personal cloud drive. Built directly on **Swift 6**, **SwiftUI**, **TDLib (1.8.71)**, **SQLite**, and **macOS Keychain**, TeleDrive combines real Telegram storage with local virtual folders, universal Quick Look previews, and crash-resilient transfer queues—with zero third-party telemetry.
 
-## Architecture
+## Verified Features
 
-- **`TeleDriveCore`** (`Sources/TeleDriveCore/`):
-  - **Authentication & Telegram Transport (`TelegramService`, `TelegramStorageTransport`, `TelegramAuthState`, `TeleDriveError`)**: Real TDLib 1.8.71 (`TDLibKit` / `TDLibFramework`) client lifecycle, phone/OTP/2FA flow, real `getMe()` profile resolution, Saved Messages + private channel discovery/creation, raw uncompressed document uploads (`InputDocument(disableContentTypeDetection: true)`), downloads, cancellation, and destination-authorized remote deletion.
-  - **Security (`KeychainStore`, `CredentialsStore`, `FileSecurityGuard`)**: macOS Keychain storage (`kSecAttrAccessibleWhenUnlockedThisDeviceOnly`) for `api_id`, `api_hash`, and a random 32-byte TDLib database encryption key; path traversal sanitization, POSIX `lstat` symlink rejection, `0600`/`0700` local file permissions, and secret-redacting logs/errors.
-  - **Storage & File Management (`TelegramStorageIndex`, `UploadEngine`, `DownloadEngine`, `FileManagerService`, `FileQueryEngine`, `PreviewCacheManager`)**: Paginated & incremental sync, multi-channel isolation with independent checkpoints, nested virtual folders, local display rename, SQLite-indexed search/sort/filter/pagination, streaming 1 MiB chunked SHA-256 verification, and 50 MB / 250 MB LRU Quick Look cache.
-  - **Database & Reliability (`SQLiteDatabase`, `StorageDatabase`, `DatabaseBackupManager`, `BackgroundSyncScheduler`, `StorageMaintenanceService`, `RetryPolicy`, `StructuredLogger`)**: WAL-mode `SQLite3` with `PRAGMA integrity_check` / `foreign_key_check`, `wal_checkpoint`, `sqlite3_backup` online backups, versioned migrations (v1 & v2), orphan recovery, corruption quarantine, macOS sleep/wake-aware background sync, and `0600` rotating JSONL logs.
-  - **macOS UX & Auto-Update Services (`AppPreferencesStore`, `DashboardSummary`, `TransferMetricsTracker`, `MacNotificationService`, `UpdateService`, `AppcastParser`, `SemanticVersion`)**: Local preferences (Light/Dark/System, favorites, pinned folders, recently opened MRU), real measurable transfer speeds, indexed dashboard totals, permission-aware `UNUserNotificationCenter` notifications, and Sparkle 2–compatible appcast update checks with mandatory SHA-256 verification.
-- **`TeleDrive`** (`Sources/TeleDrive/`):
-  - Native SwiftUI app with Finder-style `NavigationSplitView`, Overview Dashboard, Grid & List views, Breadcrumbs, drag-and-drop uploads & folder moves, Quick Look (`Space`) + `NSCache` thumbnails, File Details Inspector (`⌘I`), Transfer Center, `MenuBarExtra`, and Settings.
+- **Native macOS Interface:** Built with SwiftUI `NavigationSplitView`, adaptive Light/Dark/System appearance, Finder-inspired sidebar, Grid & List views, File Inspector, Menu Bar Extra, and keyboard shortcuts (`⌘U`, `⌘⇧U`, `⌘F`, `⌘N`, `⌘I`, `Space`, `⌘1`, `⌘2`, `⌘R`).
+- **Real Telegram Storage Engine (TDLib):** Direct Telegram authentication (API ID/Hash, phone number, OTP, 2FA password), Saved Messages storage, and multi-channel private storage destinations with independent sync checkpoints.
+- **Direct File & Recursive Folder Upload:** Upload individual files (`⌘U`), entire nested folders (`⌘⇧U`), or drag-and-drop files and folders directly into the browser. Preserves nested folder hierarchies locally in SQLite (schema v3), including empty directories, filename collision disambiguation, batch progress, cancellation, and retry.
+- **Virtual Folder Organization & Instant Search:** Nested virtual folders, breadcrumbs, local display-name renaming, multi-select bulk move/delete with confirmation, duplicate detection, and indexed SQLite search/sorting/filtering (benchmarked at 10,000 indexed files).
+- **Universal File Preview & Quick Look:** Double-click any file in Grid or List view or press `Space` to preview Images (PNG, JPG, HEIC, GIF, TIFF, WebP), Documents (PDF, TXT, RTF, Office formats), and Media (MP4, MOV, M4V, MP3, WAV, AAC), with live remote download progress, explicit confirmation for files over 50 MB, corrupt-file rejection, LRU cache eviction, and a metadata fallback panel for unsupported formats.
+- **Transfer Center & Reliability:** Persistent SQLite upload/download queues, streaming SHA-256 verification, atomic file exports, crash recovery on restart, online SQLite backup/restore (`sqlite3_backup`), WAL checkpointing, and `PRAGMA integrity_check`.
+- **Keychain Credential Security:** Stores Telegram `api_id`, `api_hash`, and the 32-byte TDLib database encryption key exclusively in macOS Keychain (`kSecAttrAccessibleWhenUnlockedThisDeviceOnly`), with `0600`/`0700` owner-only local file permissions and symlink/path-traversal guards.
+- **Universal Binary (`arm64` + `x86_64`):** Packaged as a fat macOS binary embedding a Universal `TDLibFramework.framework`.
+- **Sparkle-Compatible Update Download & Verification:** Native Swift 6 appcast parser (`AppcastParser`) and download engine (`UpdateService`) enforcing HTTPS remote feeds, disk-space checks, byte-length checks, cancellation, and mandatory SHA-256 verification before opening the verified `.dmg` for manual installation.
 
-## Requirements
+## Important Disclosures & Current Limitations
 
-- **macOS 14.0 (Sonoma) or later** (Apple Silicon; Intel `x86_64` supported by `TDLibFramework`)
-- **Swift 6.0+** (Xcode 16+ or macOS Command Line Tools for building from source)
-- Internet connection and your own Telegram `api_id` & `api_hash` from [my.telegram.org](https://my.telegram.org)
+- **Ad-Hoc Signed & Not Notarized:** The distributed `v1.0.0` DMG is ad-hoc signed and **not** signed with an Apple Developer ID or notarized by Apple. On first launch, macOS Gatekeeper may require right-clicking **TeleDrive.app → Open** (or allowing it in **System Settings → Privacy & Security**). Rebuilt ad-hoc binaries may also trigger a one-time macOS Keychain permission prompt.
+- **Manual DMG Updates Only:** TeleDrive uses a **download-and-verify** update flow rather than automatic in-place Sparkle bundle replacement. Public automatic updates require Developer ID signing, Apple notarization, and EdDSA feed signatures.
+- **Telegram Authentication Required:** Live upload, download, sync, and remote preview operations require signing into your own Telegram account using an `api_id` and `api_hash` from [my.telegram.org](https://my.telegram.org).
+- **Intel Compatibility Verification:** The `x86_64` slice is built, linked, and launch-verified via Rosetta 2 on Apple Silicon; runtime verification on physical Intel Mac hardware has not yet been performed.
+- **Telegram Folder Architecture:** Telegram Saved Messages and private channels store documents flat; TeleDrive maintains the nested virtual folder tree locally in SQLite and binds confirmed Telegram message IDs to their virtual folders across sync and restart.
 
-## Installation & Uninstallation
+## System Requirements
 
-### Install from DMG
-1. Open `dist/TeleDrive.dmg` (or `dist/TeleDrive-1.0.0.dmg`).
-2. Drag **TeleDrive.app** to **Applications**.
-3. Launch **TeleDrive** from Applications. *(Because this build is ad-hoc signed and not notarized by Apple, right-click `TeleDrive.app` → **Open** → **Open** on first launch.)*
+- **Operating System:** macOS 14.0 (Sonoma) or later
+- **Processor:** Apple Silicon (`arm64`) or Intel (`x86_64`)
+- **Telegram Credentials:** Personal `api_id` and `api_hash` from [my.telegram.org](https://my.telegram.org)
 
-### Uninstall
-1. Open **TeleDrive → Settings → Telegram Account** and click **Reset Account → Reset Everything** to sign out and clear Keychain secrets and local session files.
-2. Quit TeleDrive and move `TeleDrive.app` to the Trash.
-3. Optionally remove `~/Library/Application Support/TeleDrive`.
+## Installation
 
-## Telegram API Configuration & Authentication
+1. Download **`TeleDrive-1.0.0.dmg`** and **`SHA256SUMS.txt`** from the GitHub Releases page.
+2. Verify the SHA-256 checksum before mounting:
+   ```bash
+   shasum -a 256 TeleDrive-1.0.0.dmg
+   ```
+   Expected checksum for Build 108:
+   ```text
+   0c4b47d7ad729bfea980fd11b2543750efa4119ab83b7f403a11920593b4ef4d
+   ```
+3. Open `TeleDrive-1.0.0.dmg` and drag **TeleDrive.app** into **Applications**.
+4. Because the build is ad-hoc signed, right-click **TeleDrive.app → Open** on first launch.
 
-1. Sign in at [my.telegram.org](https://my.telegram.org) and open **API development tools** to create an application.
-2. Copy your numeric **API ID** and **API Hash**.
-3. Launch TeleDrive, click **Connect Telegram**, and enter your API ID and API Hash (stored securely in macOS Keychain).
-4. Enter your international phone number (e.g. `+14155550100`), enter the Telegram login code, and enter your Two-Step Verification password if enabled.
-5. On subsequent launches, TeleDrive automatically restores your encrypted TDLib session.
+## Telegram API Configuration
 
-## Storage & File Management Guide
+1. Visit [https://my.telegram.org](https://my.telegram.org) and sign in with your Telegram account.
+2. Open **API development tools** and create a desktop application to obtain your **`api_id`** and **`api_hash`**.
+3. Launch TeleDrive, click **Connect Telegram**, enter your `api_id` and `api_hash`, and sign in with your phone number, login code, and (if enabled) Two-Step Verification password.
+4. Your API credentials and TDLib database encryption key are stored in **macOS Keychain** and never leave your Mac.
 
-- **Upload:** Click **Upload (`⌘U`)** or drag and drop files onto the file browser. Files are validated (up to Telegram's 2 GiB standard / 4 GiB Premium limit), staged with `0600` permissions, and confirmed only upon Telegram's `updateMessageSendSucceeded`.
-- **Download:** Click the download button for `~/Downloads` export or **Save As…** (`NSSavePanel`). Downloads export atomically via `.part` files with size and SHA-256 verification.
-- **Virtual Folders & Local Rename:** Press `⌘N` to create nested virtual folders, drag files onto folders or breadcrumbs, or rename local display names (stored in SQLite; remote Telegram document filenames are preserved).
-- **Quick Look (`Space`):** Press `Space` on any selected file to preview in macOS Quick Look (auto-caches files ≤50 MB; larger files prompt explicit download).
-- **Multi-Channel Storage:** Click **+** next to **Destinations** in the sidebar to add an existing private Telegram channel or create a new private storage channel. Removing a channel from TeleDrive deletes local cache only — never remote Telegram messages.
+## Build from Source
 
-## Keyboard Shortcuts
+### Prerequisites
+- macOS 14+ with Swift 6.0+ (Xcode 16+ or Swift 6 Command Line Tools)
 
-| Shortcut | Action |
-| --- | --- |
-| `⌘U` | Upload files (`NSOpenPanel`) |
-| `⌘F` | Focus search field |
-| `⌘N` | New virtual folder |
-| `⌘I` | Toggle File Inspector |
-| `Space` | Quick Look preview |
-| `⌘1` | Grid view |
-| `⌘2` | List view |
-| `⌘R` | Sync with Telegram |
-
-## Security & Backup Model
-
-- **Keychain:** `api_id`, `api_hash`, and the 32-byte TDLib database encryption key are stored in macOS Keychain (`kSecAttrAccessibleWhenUnlockedThisDeviceOnly`).
-- **Local Metadata & FileVault:** `teledrive.sqlite`, `-wal`/`-shm`, backups, preview cache, staging files, and logs enforce `0600`/`0700` owner-only permissions and never contain credentials. Enable **macOS FileVault** for full-disk encryption at rest of local metadata and caches.
-- **Backup & Restore:** Export validated SQLite online backups or restore with confirmation (and automatic pre-restore safety snapshot) in **Settings → Reliability & Backup**.
-- **Zero Third-Party Telemetry:** No analytics or telemetry are transmitted anywhere.
-
-## Build, Verify & Package from Source
-
+### Debug Build & Automated Tests
 ```bash
-# Debug build & full 53-test verification + benchmark suite
 swift build
 swift run TeleDriveVerification
+```
+Latest verified result: **64 passed, 0 failed** (zero Swift 6 compiler warnings).
 
-# Universal Binary Release build (arm64 + x86_64), packaging, checksums & full verification
+### Universal Release Build & DMG Packaging
+```bash
 ./scripts/build-release.sh
-./scripts/package-release.sh 1.0.0 101
-./scripts/generate-checksums.sh 1.0.0 101
+./scripts/package-release.sh 1.0.0 108
+./scripts/generate-checksums.sh 1.0.0 108
 ./scripts/verify-release.sh 1.0.0
 ```
 
-## Auto-Update System & Limitations
+## Project Structure
 
-- TeleDrive includes a native Sparkle 2–compatible Appcast XML updater (**TeleDrive → Check for Updates…** or **Settings → About → Check for Updates…**).
-- Remote feeds must use **HTTPS** (`http://` is blocked), downloads are verified via **SHA-256**, and updates are **never installed silently**.
-- **Public Production Requirement:** Before serving automatic updates publicly to end users, sign `TeleDrive.app` and `TeleDrive.dmg` with an Apple **Developer ID Application** certificate, notarize with `xcrun notarytool`, and sign the Sparkle appcast enclosures with an EdDSA key.
+```text
+TeleDrive/
+├── Package.swift                      # Swift 6 package manifest (TDLibKit dependency)
+├── Sources/
+│   ├── TeleDriveCore/                 # Platform-independent core engine
+│   │   ├── Database/                  # SQLite3 wrapper, migrations (v1–v3), health & WAL
+│   │   ├── Models/                    # Core file, folder, and destination models
+│   │   ├── Reliability/               # Backups, retry policy, maintenance, structured logging
+│   │   ├── Security/                  # KeychainStore, CredentialsStore, FileSecurityGuard
+│   │   ├── Storage/                   # UploadEngine, FolderUploadCoordinator, DownloadEngine, PreviewCacheManager
+│   │   ├── Telegram/                  # TDLib TelegramService, auth & connection state machine
+│   │   ├── Updates/                   # AppcastParser, SemanticVersion, UpdateService
+│   │   └── UX/                        # AppPreferencesStore, StartupState, TeleDriveBrandInfo
+│   ├── TeleDrive/                     # Native macOS SwiftUI application
+│   │   ├── App/                       # TeleDriveApp, RootView
+│   │   ├── Core/                      # AppModel
+│   │   ├── DesignSystem/              # TeleDriveDesignSystem, TeleDriveBrandView
+│   │   ├── Features/                  # Auth, Dashboard, Files, Preview, Settings, Transfers, Updates
+│   │   └── Resources/                 # AppIcon.icns, Brand SVGs, TeleDrive.entitlements
+│   └── TeleDriveVerification/         # 64-test automated verification & benchmark suite
+├── scripts/                           # Build, packaging, checksum, and verification scripts
+├── docs/                              # Brand guidelines, release notes, appcast, release plan
+└── .github/                           # CI workflow, issue templates, PR template
+```
 
-## Known Limitations (`v1.0.0`)
+## Troubleshooting
 
-- **Not Notarized / Ad-Hoc Signed:** Apple Developer ID signing and notarization are excluded from this release.
-- **Live Telegram E2E verification:** Automated tests verify all 53 unit, integration, reliability, security, auto-update, benchmark, and leak checks; interactive end-to-end verification against live Telegram servers requires launching `TeleDrive.app` with your personal Telegram credentials.
-- **Notifications require `.app` bundle:** `UNUserNotificationCenter` banners only deliver when running the packaged `TeleDrive.app` bundle.
-- **Virtual folders are Mac-local:** Stored in local SQLite and preserved across Telegram syncs.
+- **Gatekeeper warning on first open:** Right-click `TeleDrive.app` in Applications and choose **Open**, then confirm.
+- **Keychain prompt after updating:** Because ad-hoc builds change code-signature hash across releases, click **Always Allow** when macOS Keychain prompts for `com.riyad.TeleDrive`.
+- **Database health or cache issues:** Open **Settings → Reliability & Backup** to run **Maintenance**, export a **Database Backup**, or **Clear Local Caches** (remote Telegram files are never deleted by maintenance or cache cleanup).
 
-See [CHANGELOG.md](CHANGELOG.md), [docs/RELEASE_NOTES_v1.0.0.md](docs/RELEASE_NOTES_v1.0.0.md), and [docs/GITHUB_RELEASE_v1.0.0.md](docs/GITHUB_RELEASE_v1.0.0.md) for release details.
+## Security & Privacy
 
-## Direct Folder Upload & Universal Preview
+See [SECURITY.md](SECURITY.md) for the full security model, Keychain encryption details, filesystem hardening, and vulnerability reporting instructions.
 
-- **Direct Folder Upload (`⌘⇧U` / `Upload Folder…` / Drag-and-Drop):** Recursively uploads nested directories while preserving the folder hierarchy in TeleDrive's local SQLite virtual folder tree (schema v3), including empty directories, filename collision disambiguation, batch progress, Cancel Folder Upload, and Retry Failed. *(Telegram itself stores each document flat in the destination chat; TeleDrive binds each Telegram message ID to its virtual folder locally.)*
-- **Universal File Preview & Quick Look (`Space` / Double-Click / Inspector):** Supports images (PNG, JPG, HEIC, GIF, TIFF, WebP), documents (PDF, TXT, RTF, Office formats), and media (MP4, MOV, M4V, MP3, WAV, AAC) with cached instant preview, remote download progress, explicit confirmation for files over 50 MB, corrupt-file rejection, LRU cache eviction, and metadata fallback for unsupported formats.
+## Documentation & Release Notes
 
-## Developer & Support
+- [CHANGELOG.md](CHANGELOG.md)
+- [docs/BRAND_GUIDELINES.md](docs/BRAND_GUIDELINES.md)
+- [docs/RELEASE_NOTES_v1.0.0.md](docs/RELEASE_NOTES_v1.0.0.md)
+- [docs/RELEASE_PLAN_v1.0.1.md](docs/RELEASE_PLAN_v1.0.1.md)
 
-- **Developed by Riyad Hasan** (shown in **About TeleDrive** and **Settings → About**).
-- **Buy Me a Coffee** (*Link Coming Soon*): Visually present in **About TeleDrive** and **Settings → About** and strictly non-navigating until a verified `https://` donation URL is configured via `TeleDriveDonationURL` in `Info.plist`.
+## License
 
-## Update Engine Notes
-
-- TeleDrive includes a native Swift 6 Sparkle-appcast-compatible **Download-and-Verify** update engine (`AppcastParser` + `UpdateService`) enforcing HTTPS remote feeds, disk-space validation, byte-length validation, download cancellation, and mandatory SHA-256 verification before opening the verified `.dmg` for manual installation.
-- **Limitation:** Because this release is ad-hoc signed and not notarized (and does not bundle Sparkle's `SPUUpdater` privileged installer), automatic silent in-place bundle replacement is intentionally not enabled; public automatic updates require Developer ID signing, notarization, and EdDSA feed signatures.
+Released under the [MIT License](LICENSE). Copyright © 2027 **Riyad Hasan**.

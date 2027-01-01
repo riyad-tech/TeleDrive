@@ -1,0 +1,42 @@
+name: CI
+
+on:
+  push:
+    branches: ["main"]
+  pull_request:
+    branches: ["main"]
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-and-verify:
+    name: Swift 6 Build, Tests & Universal Binary
+    runs-on: macos-15
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Show Swift toolchain
+        run: swift --version
+
+      - name: Resolve Swift package dependencies
+        run: swift package resolve
+
+      - name: Build Debug (Swift 6 strict concurrency)
+        run: swift build
+
+      - name: Run TeleDriveVerification test suite
+        run: swift run TeleDriveVerification
+
+      - name: Build Universal Binary (arm64 + x86_64)
+        run: ./scripts/build-release.sh
+
+      - name: Verify Universal Binary architectures
+        run: |
+          lipo -info .build/universal/TeleDrive
+          lipo -archs .build/universal/TeleDrive | grep -q "arm64"
+          lipo -archs .build/universal/TeleDrive | grep -q "x86_64"

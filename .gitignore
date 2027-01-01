@@ -1,8 +1,41 @@
+# macOS & Finder
 .DS_Store
+.AppleDouble
+.LSOverride
+Icon?
+._*
+
+# SwiftPM & Xcode Build Artifacts
 .build/
-dist/
+.swiftpm/xcode/package.xcworkspace/contents.xcworkspacedata
 DerivedData/
+*.xcodeproj/
+*.xcworkspace/
 *.xcuserstate
 xcuserdata/
-*.xcodeproj/project.xcworkspace/xcuserdata/
+
+# Release & Distribution Artifacts (publish DMGs via GitHub Releases, not Git)
+dist/
+*.dmg
+*.pkg
+*.zip
+*.app/
+
+# Secrets, Credentials, Signing & Local Runtime Data
+.env
+.env.*
 Secrets.xcconfig
+*.p12
+*.cer
+*.pem
+*.key
+*.mobileprovision
+*.provisionprofile
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+*.db
+td.binlog
+*.log
+*.jsonl
+*.ips

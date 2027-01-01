@@ -1,0 +1,45 @@
+name: Bug Report
+description: Report a crash, hang, upload/download issue, or UI bug in TeleDrive.
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Please **never** include your Telegram `api_hash`, phone number, OTP code, 2FA password, or session files.
+  - type: input
+    id: version
+    attributes:
+      label: TeleDrive Version & Build
+      placeholder: "e.g., 1.0.0 (Build 108)"
+    validations:
+      required: true
+  - type: input
+    id: macos
+    attributes:
+      label: macOS Version & Architecture
+      placeholder: "e.g., macOS 15.2 (Apple Silicon arm64) or Intel x86_64"
+    validations:
+      required: true
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened?
+      description: Clear description of the bug and expected behavior.
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to Reproduce
+      placeholder: |
+        1. Open TeleDrive
+        2. Click '...'
+        3. Observe '...'
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Relevant Crash Report or Sanitized Logs
+      description: Paste any relevant stack trace (redacting personal details).
