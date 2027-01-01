@@ -1,19 +1,37 @@
 import Foundation
 
-struct DriveFile: Identifiable, Hashable {
-    let id: Int64
-    var name: String
-    var size: Int64
-    var mimeType: String
-    var modifiedAt: Date
-    var localURL: URL?
-    var telegramMessageID: Int64?
+public struct DriveFile: Identifiable, Hashable, Sendable {
+    public let id: Int64
+    public var name: String
+    public var size: Int64
+    public var mimeType: String
+    public var modifiedAt: Date
+    public var localURL: URL?
+    public var telegramMessageID: Int64?
 
-    var formattedSize: String {
+    public init(
+        id: Int64,
+        name: String,
+        size: Int64,
+        mimeType: String,
+        modifiedAt: Date,
+        localURL: URL? = nil,
+        telegramMessageID: Int64? = nil
+    ) {
+        self.id = id
+        self.name = name
+        self.size = size
+        self.mimeType = mimeType
+        self.modifiedAt = modifiedAt
+        self.localURL = localURL
+        self.telegramMessageID = telegramMessageID
+    }
+
+    public var formattedSize: String {
         ByteCountFormatter.string(fromByteCount: size, countStyle: .file)
     }
 
-    var symbol: String {
+    public var symbol: String {
         switch mimeType {
         case let value where value.contains("pdf"): return "doc.richtext"
         case let value where value.contains("image"): return "photo"
@@ -25,15 +43,16 @@ struct DriveFile: Identifiable, Hashable {
     }
 }
 
-enum DriveSection: String, CaseIterable, Identifiable {
+public enum DriveSection: String, CaseIterable, Identifiable, Sendable {
     case allFiles = "All Files"
     case recent = "Recent"
     case uploads = "Uploads"
     case downloads = "Downloads"
     case favorites = "Favorites"
 
-    var id: String { rawValue }
-    var icon: String {
+    public var id: String { rawValue }
+
+    public var icon: String {
         switch self {
         case .allFiles: "folder.fill"
         case .recent: "clock"

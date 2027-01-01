@@ -1,4 +1,5 @@
 import SwiftUI
+import TeleDriveCore
 import UniformTypeIdentifiers
 
 struct FileBrowserView: View {

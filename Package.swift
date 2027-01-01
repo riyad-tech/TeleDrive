@@ -4,15 +4,39 @@ import PackageDescription
 let package = Package(
     name: "TeleDrive",
     platforms: [.macOS(.v14)],
-    products: [.executable(name: "TeleDrive", targets: ["TeleDrive"])],
+    products: [
+        .library(name: "TeleDriveCore", targets: ["TeleDriveCore"]),
+        .executable(name: "TeleDrive", targets: ["TeleDrive"])
+    ],
     dependencies: [
         .package(url: "https://github.com/Swiftgram/TDLibKit", branch: "main")
     ],
     targets: [
+        .target(
+            name: "TeleDriveCore",
+            dependencies: [
+                .product(name: "TDLibKit", package: "TDLibKit")
+            ],
+            path: "Sources/TeleDriveCore"
+        ),
         .executableTarget(
             name: "TeleDrive",
-            dependencies: [.product(name: "TDLibKit", package: "TDLibKit")],
-            path: "Sources/TeleDrive"
+            dependencies: ["TeleDriveCore"],
+            path: "Sources/TeleDrive",
+            exclude: ["Resources/TeleDrive.entitlements"]
+        ),
+        .executableTarget(
+            name: "TeleDriveVerification",
+            dependencies: [
+                "TeleDriveCore",
+                .product(name: "TDLibKit", package: "TDLibKit")
+            ],
+            path: "Sources/TeleDriveVerification"
+        ),
+        .testTarget(
+            name: "TeleDriveTests",
+            dependencies: ["TeleDriveCore"],
+            path: "Tests/TeleDriveTests"
         )
     ]
 )

@@ -17,16 +17,38 @@ packages:
     url: https://github.com/Swiftgram/TDLibKit
     branch: main
 targets:
+  TeleDriveCore:
+    type: framework
+    platform: macOS
+    sources:
+      - path: Sources/TeleDriveCore
+    dependencies:
+      - package: TDLibKit
+        product: TDLibKit
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.riyad.TeleDriveCore
+        PRODUCT_NAME: TeleDriveCore
   TeleDrive:
     type: application
     platform: macOS
     sources:
       - path: Sources/TeleDrive
     dependencies:
-      - package: TDLibKit
-        product: TDLibKit
+      - target: TeleDriveCore
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.riyad.TeleDrive
         PRODUCT_NAME: TeleDrive
         SWIFT_EMIT_LOC_STRINGS: YES
+  TeleDriveTests:
+    type: bundle.unit-test
+    platform: macOS
+    sources:
+      - path: Tests/TeleDriveTests
+    dependencies:
+      - target: TeleDriveCore
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.riyad.TeleDriveTests
+        PRODUCT_NAME: TeleDriveTests

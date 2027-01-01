@@ -1,9 +1,11 @@
 import SwiftUI
+import TeleDriveCore
 
 struct SettingsView: View {
     @EnvironmentObject private var model: AppModel
-    @AppStorage("telegram.apiID") private var apiIDText = ""
     @AppStorage("teleDrive.theme") private var theme = "System"
+    @State private var showResetAlert = false
+    @State private var isBusy = false
 
     var body: some View {
         Form {
@@ -16,24 +18,84 @@ struct SettingsView: View {
                 .pickerStyle(.segmented)
                 .onChange(of: theme) { _, value in model.themeChoice = value }
             }
-            Section("Telegram") {
-                LabeledContent("Connection", value: model.isConnected ? "Connected" : "Not connected")
-                TextField("API ID", text: $apiIDText)
-                LabeledContent("API hash", value: KeychainStore.read("telegram.apiHash") == nil ? "Not configured" : "Stored in Keychain")
-                Button("Connect / Sign in") { model.connect() }
+
+            Section("Telegram Account") {
+                LabeledContent("Status", value: model.authState.statusDescription)
+                if let user = model.currentUser {
+                    LabeledContent("Account", value: user.displayName)
+                    if let handle = user.formattedHandle {
+                        LabeledContent("Username", value: handle)
+                    }
+                    if !user.phoneNumber.isEmpty {
+                        LabeledContent("Phone", value: "+\(user.phoneNumber)")
+                    }
+                }
+                LabeledContent("Network", value: model.connectionState.label)
+                LabeledContent("API ID", value: model.telegram.savedAPIIDString().isEmpty ? "Not configured" : model.telegram.savedAPIIDString())
+                LabeledContent("API Hash", value: model.telegram.hasSavedCredentials() ? "Stored in Keychain" : "Not configured")
+                LabeledContent("Database Encryption", value: model.telegram.hasDatabaseEncryptionKey() ? "AES/SQLCipher Key in Keychain" : "Not initialized")
+
+                HStack {
+                    Button(model.isConnected ? "Manage Account" : "Connect / Sign In") {
+                        model.connect()
+                    }
+                    .buttonStyle(.borderedProminent)
+
+                    if model.isConnected {
+                        Button("Sign Out") {
+                            Task {
+                                isBusy = true
+                                defer { isBusy = false }
+                                await model.logOut()
+                            }
+                        }
+                        .disabled(isBusy)
+                    }
+
+                    Button("Reset Account", role: .destructive) {
+                        showResetAlert = true
+                    }
+                    .disabled(isBusy)
+                }
             }
+
             Section("Storage") {
                 LabeledContent("Storage location", value: "Telegram Saved Messages")
-                Text("File metadata is intended to be indexed locally. Telegram remains the remote file store.")
-                    .font(.caption).foregroundStyle(.secondary)
+                Text("File metadata will be indexed locally in SQLite. Telegram remains the remote file store.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
             }
+
             Section("About") {
-                LabeledContent("Version", value: "0.1.0 (Development)")
-                LabeledContent("Engine", value: "Telegram TDLib")
+                LabeledContent("Version", value: "0.2.0 (Phase 1)")
+                LabeledContent("Engine", value: "Telegram TDLib (1.8.71)")
             }
         }
         .formStyle(.grouped)
         .padding(20)
-        .frame(width: 520, height: 480)
+        .frame(width: 540, height: 520)
+        .confirmationDialog(
+            "Reset Telegram account and local session?",
+            isPresented: $showResetAlert,
+            titleVisibility: .visible
+        ) {
+            Button("Reset Session & Keep API Credentials", role: .destructive) {
+                Task {
+                    isBusy = true
+                    defer { isBusy = false }
+                    await model.resetAccount(clearAPICredentials: false)
+                }
+            }
+            Button("Reset Everything (Clear API Credentials)", role: .destructive) {
+                Task {
+                    isBusy = true
+                    defer { isBusy = false }
+                    await model.resetAccount(clearAPICredentials: true)
+                }
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("Removes the local encrypted TDLib database and signs out on this Mac. Your files in Telegram are untouched.")
+        }
     }
 }
