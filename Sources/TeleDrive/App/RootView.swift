@@ -109,6 +109,31 @@ struct RootView: View {
                 Divider()
             }
 
+            if case .failed(let message) = model.authState {
+                HStack(spacing: 10) {
+                    Image(systemName: "wifi.exclamationmark")
+                        .foregroundStyle(.red)
+                    Text(message)
+                        .font(.callout)
+                        .lineLimit(2)
+                    Spacer()
+                    Button("Retry") {
+                        Task { await model.retryTelegramSession() }
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    Button("Account…") {
+                        model.connect()
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 8)
+                .background(Color.red.opacity(0.10))
+                Divider()
+            }
+
             switch model.selectedSection {
             case .dashboard:
                 DashboardView()

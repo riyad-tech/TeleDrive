@@ -48,6 +48,14 @@ private final class SendableTDLibManager: @unchecked Sendable {
     init() {
         self.raw = TDLibClientManager()
     }
+
+    /// Creates a `TDLibClient` with a strictly `nonisolated` update bridge so TDLib's background
+    /// `updateHandlerQueue` never trips Swift 6 `@MainActor` runtime isolation assertions (`SIGTRAP`).
+    nonisolated func makeClient(onUpdate: @escaping @Sendable (Data) -> Void) -> TDLibClient {
+        raw.createClient { data, _ in
+            onUpdate(data)
+        }
+    }
 }
 
 /// Owns the TDLib client lifecycle, encrypted local database setup, authentication state machine,
@@ -79,17 +87,23 @@ public final class TelegramService: ObservableObject, TelegramServicing, Telegra
     private let credentialsStore: CredentialsStore
     private let baseDirectoryURL: URL
     private let decoder: JSONDecoder
+    private let startupTimeoutSeconds: TimeInterval
 
     private var manager: SendableTDLibManager?
     private var clientBox: SendableTDLibClient?
     private var activeCredentials: TelegramAPICredentials?
+    private var cachedEncryptionKey: Data?
+    private var isStarting = false
+    private var startupTimeoutTask: Task<Void, Never>?
     private var pendingCloseContinuations: [CheckedContinuation<Void, Never>] = []
 
     public init(
         credentialsStore: CredentialsStore = CredentialsStore(),
-        baseDirectoryURL: URL? = nil
+        baseDirectoryURL: URL? = nil,
+        startupTimeoutSeconds: TimeInterval = 15
     ) {
         self.credentialsStore = credentialsStore
+        self.startupTimeoutSeconds = startupTimeoutSeconds
         if let baseDirectoryURL {
             self.baseDirectoryURL = baseDirectoryURL
         } else {
@@ -114,16 +128,40 @@ public final class TelegramService: ObservableObject, TelegramServicing, Telegra
     }
 
     /// Automatically resumes an existing encrypted TDLib session on app launch if credentials exist in Keychain.
+    /// Runs Keychain I/O off the main thread so macOS Keychain prompts never freeze the UI.
     public func restoreSessionIfConfigured() async {
-        guard clientBox == nil else { return }
+        guard !isStarting else { return }
+        if clientBox != nil, authState != .closed {
+            if case .failed = authState {
+                // Allow retry when recovering from a previous failure.
+            } else {
+                return
+            }
+        }
         do {
-            guard let credentials = try credentialsStore.loadCredentials() else {
+            let store = self.credentialsStore
+            let credentials = try await Task.detached(priority: .userInitiated) {
+                try store.loadCredentials()
+            }.value
+            guard let credentials else {
                 authState = .unconfigured
                 return
             }
             try await start(credentials: credentials)
         } catch {
             authState = .failed(TeleDriveError.from(error).localizedDescription)
+        }
+    }
+
+    /// Creates a strictly `nonisolated` `@Sendable` update callback suitable for TDLib's background
+    /// dispatch queue. Exposed internally so regression tests can invoke it from background queues.
+    public nonisolated static func makeBackgroundUpdateBridge(
+        for service: TelegramService
+    ) -> @Sendable (Data) -> Void {
+        { [weak service] data in
+            Task { @MainActor [weak service] in
+                await service?.handleIncomingUpdate(data: data)
+            }
         }
     }
 
@@ -134,12 +172,48 @@ public final class TelegramService: ObservableObject, TelegramServicing, Telegra
     }
 
     private func start(credentials: TelegramAPICredentials) async throws {
+        guard !isStarting else { return }
+        isStarting = true
+        defer { isStarting = false }
+
+        let previousCredentials = activeCredentials
         activeCredentials = credentials
 
-        // If a client is already running with the same credentials and not closed, reuse it.
-        if clientBox != nil, authState != .closed {
-            return
+        // Reuse an already-running healthy client for the same credentials.
+        if let existingBox = clientBox {
+            let isFailedState: Bool
+            if case .failed = authState { isFailedState = true } else { isFailedState = false }
+            if authState != .closed && !isFailedState && previousCredentials == credentials {
+                return
+            }
+            // Close stale or failed client cleanly before starting a replacement.
+            _ = try? await existingBox.raw.close()
+            await waitForClientClose()
+            clientBox = nil
         }
+
+        // Resolve the TDLib database encryption key off the main thread in a single Keychain read.
+        // Never silently rotate a key if an encrypted `td.binlog` already exists on disk.
+        let binlogExists = FileManager.default.fileExists(
+            atPath: baseDirectoryURL.appendingPathComponent("td.binlog").path
+        )
+        let store = self.credentialsStore
+        let resolvedKey: Data?
+        if let cached = cachedEncryptionKey, cached.count == 32 {
+            resolvedKey = cached
+        } else {
+            resolvedKey = try await Task.detached(priority: .userInitiated) {
+                try store.resolveDatabaseEncryptionKey(allowCreationIfMissing: !binlogExists)
+            }.value
+        }
+
+        guard let encryptionKey = resolvedKey else {
+            let message = "Existing encrypted Telegram database found, but its Keychain encryption key is unavailable. Unlock macOS Keychain or reset the local session."
+            authState = .failed(message)
+            connectionState = .disconnected
+            throw TeleDriveError.tdlibError(code: 401, message: message)
+        }
+        cachedEncryptionKey = encryptionKey
 
         // Ensure local storage directory exists with owner-only permissions (0700).
         do {
@@ -160,20 +234,40 @@ public final class TelegramService: ObservableObject, TelegramServicing, Telegra
 
         authState = .initializing
         connectionState = .connecting
+        armStartupTimeoutWatchdog()
 
         let managerBox = manager ?? SendableTDLibManager()
         manager = managerBox
 
-        let createdClient = managerBox.raw.createClient { [weak self] data, _ in
-            Task { @MainActor [weak self] in
-                await self?.handleIncomingUpdate(data: data)
-            }
-        }
+        let updateBridge = Self.makeBackgroundUpdateBridge(for: self)
+        let createdClient = managerBox.makeClient(onUpdate: updateBridge)
         let box = SendableTDLibClient(createdClient)
         clientBox = box
 
         // Keep TDLib's internal C++ stderr logging quiet (errors only).
         _ = try? await box.raw.setLogVerbosityLevel(newVerbosityLevel: 1)
+    }
+
+    private func armStartupTimeoutWatchdog() {
+        startupTimeoutTask?.cancel()
+        let timeoutSeconds = max(0.1, startupTimeoutSeconds)
+        startupTimeoutTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .seconds(timeoutSeconds))
+            guard !Task.isCancelled, let self else { return }
+            switch self.authState {
+            case .initializing, .waitTdlibParameters:
+                self.connectionState = .disconnected
+                self.authState = .failed("Telegram initialization timed out. Check your network connection or retry.")
+                StructuredLogger.shared.log(.error, category: .auth, "TDLib startup watchdog timed out")
+            default:
+                break
+            }
+        }
+    }
+
+    private func cancelStartupTimeoutWatchdog() {
+        startupTimeoutTask?.cancel()
+        startupTimeoutTask = nil
     }
 
     public func submitPhoneNumber(_ phone: String) async throws {
@@ -292,11 +386,18 @@ public final class TelegramService: ObservableObject, TelegramServicing, Telegra
         }
     }
 
-    /// Graceful synchronous shutdown hook for `NSApplication.willTerminateNotification`.
+    /// Graceful non-blocking shutdown hook for `NSApplication.willTerminateNotification`.
     public func shutdown() {
-        manager?.raw.closeClients()
+        cancelStartupTimeoutWatchdog()
+        let activeManager = manager
+        manager = nil
         clientBox = nil
         connectionState = .disconnected
+        if let activeManager {
+            DispatchQueue.global(qos: .utility).async {
+                activeManager.raw.closeClients()
+            }
+        }
     }
 
     // MARK: - Update Handling
@@ -353,33 +454,43 @@ public final class TelegramService: ObservableObject, TelegramServicing, Telegra
             await configureTdlibParameters()
 
         case .authorizationStateWaitPhoneNumber:
+            cancelStartupTimeoutWatchdog()
             authState = .waitPhoneNumber
 
         case .authorizationStateWaitCode(let waitCode):
+            cancelStartupTimeoutWatchdog()
             authState = .waitCode(CodeDeliveryInfo(tdInfo: waitCode.codeInfo))
 
         case .authorizationStateWaitEmailAddress:
+            cancelStartupTimeoutWatchdog()
             authState = .waitEmailAddress
 
         case .authorizationStateWaitEmailCode(let waitEmailCode):
+            cancelStartupTimeoutWatchdog()
             authState = .waitEmailCode(emailPattern: waitEmailCode.codeInfo.emailAddressPattern)
 
         case .authorizationStateWaitPassword(let waitPassword):
+            cancelStartupTimeoutWatchdog()
             authState = .waitPassword(PasswordChallengeInfo(tdState: waitPassword))
 
         case .authorizationStateWaitRegistration:
+            cancelStartupTimeoutWatchdog()
             authState = .waitRegistration
 
         case .authorizationStateReady:
+            cancelStartupTimeoutWatchdog()
             await loadCurrentUserProfile()
 
         case .authorizationStateLoggingOut:
+            cancelStartupTimeoutWatchdog()
             authState = .loggingOut
 
         case .authorizationStateClosing:
+            cancelStartupTimeoutWatchdog()
             authState = .closing
 
         case .authorizationStateClosed:
+            cancelStartupTimeoutWatchdog()
             clientBox = nil
             connectionState = .disconnected
             authState = .closed
@@ -387,6 +498,7 @@ public final class TelegramService: ObservableObject, TelegramServicing, Telegra
 
         case .authorizationStateWaitOtherDeviceConfirmation,
              .authorizationStateWaitPremiumPurchase:
+            cancelStartupTimeoutWatchdog()
             // Fallback to phone number / standard flow notice if triggered unexpectedly.
             authState = .failed("Unsupported Telegram login challenge. Please sign in with a standard Telegram account.")
         }
@@ -399,7 +511,25 @@ public final class TelegramService: ObservableObject, TelegramServicing, Telegra
         }
 
         do {
-            let encryptionKey = try credentialsStore.getOrCreateDatabaseEncryptionKey()
+            let encryptionKey: Data
+            if let cached = cachedEncryptionKey, cached.count == 32 {
+                encryptionKey = cached
+            } else {
+                let binlogExists = FileManager.default.fileExists(
+                    atPath: baseDirectoryURL.appendingPathComponent("td.binlog").path
+                )
+                let store = self.credentialsStore
+                let loadedOpt = try await Task.detached(priority: .userInitiated) {
+                    try store.resolveDatabaseEncryptionKey(allowCreationIfMissing: !binlogExists)
+                }.value
+                guard let loaded = loadedOpt else {
+                    cancelStartupTimeoutWatchdog()
+                    authState = .failed("Existing encrypted Telegram database found, but its Keychain encryption key is unavailable. Unlock macOS Keychain or reset the local session.")
+                    return
+                }
+                cachedEncryptionKey = loaded
+                encryptionKey = loaded
+            }
             let filesDirectory = baseDirectoryURL.appendingPathComponent("files", isDirectory: true)
             let languageCode = Locale.current.language.languageCode?.identifier ?? "en"
             let appVersion = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.2.0"
@@ -421,6 +551,7 @@ public final class TelegramService: ObservableObject, TelegramServicing, Telegra
                 useTestDc: false
             )
         } catch {
+            cancelStartupTimeoutWatchdog()
             let mapped = TeleDriveError.from(error)
             authState = .failed(mapped.localizedDescription)
         }
@@ -471,6 +602,7 @@ public final class TelegramService: ObservableObject, TelegramServicing, Telegra
     }
 
     private func wipeLocalTDLibSession() throws {
+        cachedEncryptionKey = nil
         if FileManager.default.fileExists(atPath: baseDirectoryURL.path) {
             try FileManager.default.removeItem(at: baseDirectoryURL)
         }

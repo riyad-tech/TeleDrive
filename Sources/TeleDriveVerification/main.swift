@@ -1602,6 +1602,85 @@ struct TeleDriveVerificationRunner {
             try assertTrue(elapsedMs < 500.0)
         }
 
+        await run("Startup | TDLib background update bridge never traps Swift 6 MainActor assertion (Scenarios B, C, F)") {
+            let store = CredentialsStore(secretStore: InMemorySecretStore())
+            let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("TDBridge-\(UUID().uuidString)", isDirectory: true)
+            defer { try? FileManager.default.removeItem(at: tempDir) }
+
+            let service = TelegramService(credentialsStore: store, baseDirectoryURL: tempDir)
+            let bridge = TelegramService.makeBackgroundUpdateBridge(for: service)
+
+            // Deliver valid TDLib update JSON from a real non-main background DispatchQueue
+            // (reproducing the exact Thread 8 TDLibClientManager.queryResultAsync callback path).
+            let waitPhoneJSON = Data(#"{"@type":"updateAuthorizationState","authorization_state":{"@type":"authorizationStateWaitPhoneNumber"}}"#.utf8)
+            let offlineJSON = Data(#"{"@type":"updateConnectionState","state":{"@type":"connectionStateWaitingForNetwork"}}"#.utf8)
+
+            await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+                DispatchQueue.global(qos: .userInitiated).async {
+                    bridge(waitPhoneJSON)
+                    bridge(offlineJSON)
+                    cont.resume()
+                }
+            }
+
+            // Allow MainActor tasks to drain.
+            try await Task.sleep(for: .milliseconds(100))
+            try assertEqual(service.authState, .waitPhoneNumber)
+            try assertEqual(service.connectionState, .waitingForNetwork)
+        }
+
+        await run("Startup | Existing encrypted TDLib DB refuses silent key rotation when Keychain key missing (Scenario G)") {
+            let secretStore = InMemorySecretStore()
+            let store = CredentialsStore(secretStore: secretStore)
+            let creds = try TelegramAPICredentials(apiID: 123456, apiHash: "0123456789abcdef0123456789abcdef")
+            try store.saveCredentials(creds)
+
+            let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("TDEncryptGuard-\(UUID().uuidString)", isDirectory: true)
+            try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+            defer { try? FileManager.default.removeItem(at: tempDir) }
+
+            // Simulate pre-existing encrypted TDLib database on disk without Keychain key.
+            let binlogURL = tempDir.appendingPathComponent("td.binlog")
+            try Data("encrypted-tdlib-binlog".utf8).write(to: binlogURL)
+
+            let service = TelegramService(credentialsStore: store, baseDirectoryURL: tempDir)
+            await service.restoreSessionIfConfigured()
+
+            if case .failed(let message) = service.authState {
+                try assertTrue(message.contains("encryption key"))
+            } else {
+                throw TestFailure(description: "Expected .failed when td.binlog exists without Keychain key, got \(service.authState)")
+            }
+            // Key must NOT have been silently generated/rotated.
+            try assertTrue(!store.hasDatabaseEncryptionKey())
+        }
+
+        await run("Startup | Invalid credentials rejected and unconfigured stays unconfigured (Scenarios A, D, E)") {
+            let store = CredentialsStore(secretStore: InMemorySecretStore())
+            let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("TDInvalidCreds-\(UUID().uuidString)", isDirectory: true)
+            defer { try? FileManager.default.removeItem(at: tempDir) }
+
+            let service = TelegramService(credentialsStore: store, baseDirectoryURL: tempDir)
+            await service.restoreSessionIfConfigured()
+            try assertEqual(service.authState, .unconfigured)
+
+            // Invalid API ID (D)
+            do {
+                try await service.start(apiID: 0, apiHash: "0123456789abcdef0123456789abcdef")
+                throw TestFailure(description: "Expected invalidAPICredentials for apiID=0")
+            } catch let error as TeleDriveError {
+                try assertEqual(error, .invalidAPICredentials)
+            }
+
+            // Invalid API Hash (E)
+            do {
+                try await service.start(apiID: 12345, apiHash: "short")
+                throw TestFailure(description: "Expected invalidAPICredentials for short apiHash")
+            } catch let error as TeleDriveError {
+                try assertEqual(error, .invalidAPICredentials)
+            }
+        }
+
         print("\nResults: \(counters.passed) passed, \(counters.failed) failed")
         if counters.failed > 0 {
             exit(1)

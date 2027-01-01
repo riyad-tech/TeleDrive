@@ -791,6 +791,11 @@ public final class AppModel: ObservableObject {
         isShowingLogin = true
     }
 
+    public func retryTelegramSession() async {
+        errorBanner = nil
+        await telegram.restoreSessionIfConfigured()
+    }
+
     public func logOut() async {
         do {
             try await telegram.logOut()

@@ -90,6 +90,17 @@ public final class CredentialsStore: Sendable {
         return defaults.string(forKey: Keys.apiID) ?? ""
     }
 
+    /// Returns the existing 32-byte encryption key from Keychain, or generates one ONLY when
+    /// `allowCreationIfMissing` is true. Prevents silently rotating a key for an existing encrypted DB.
+    public func resolveDatabaseEncryptionKey(allowCreationIfMissing: Bool) throws -> Data? {
+        if let existing = try secretStore.readData(forKey: Keys.databaseEncryptionKey),
+           existing.count == 32 {
+            return existing
+        }
+        guard allowCreationIfMissing else { return nil }
+        return try generateAndSaveDatabaseEncryptionKey()
+    }
+
     /// Returns the 32-byte encryption key for TDLib's local SQLite database,
     /// generating and persisting a new cryptographically secure key if none exists.
     public func getOrCreateDatabaseEncryptionKey() throws -> Data {
@@ -97,7 +108,10 @@ public final class CredentialsStore: Sendable {
            existing.count == 32 {
             return existing
         }
+        return try generateAndSaveDatabaseEncryptionKey()
+    }
 
+    private func generateAndSaveDatabaseEncryptionKey() throws -> Data {
         var bytes = [UInt8](repeating: 0, count: 32)
         let status = SecRandomCopyBytes(kSecRandomDefault, bytes.count, &bytes)
         guard status == errSecSuccess else {

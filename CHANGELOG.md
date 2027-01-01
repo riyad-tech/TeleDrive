@@ -2,6 +2,15 @@
 
 All notable changes to TeleDrive for macOS are documented in this file.
 
+## [Unreleased]
+
+### Bug Fixes & Reliability
+- **Fixed critical launch crash after Telegram API configuration (`SIGTRAP` / `_dispatch_assert_queue_fail`):** Bridged `TDLibClientManager.createClient` through a strictly `nonisolated` `@Sendable` update handler so TDLib background queue callbacks never trip Swift 6 `@MainActor` runtime isolation assertions.
+- **Fixed startup freeze at 99.7% CPU:** Resolved `MenuBarExtra` KVO binding feedback loop in `TeleDriveApp` and moved SQLite health checks and disk usage scans off the main thread into staged async `AppModel.bootstrap()`.
+- **Hardened TDLib startup & shutdown:** Moved all startup Keychain reads off `@MainActor` into detached background tasks (preventing `SecurityAgent` Keychain prompts from ever freezing the main thread on ad-hoc builds), consolidated database encryption key lookup into a single cached read, added an in-flight `isStarting` guard to prevent duplicate TDLib clients, guarded existing encrypted `td.binlog` databases against silent key rotation, added a bounded 15-second startup watchdog with a non-blocking Retry banner in `RootView`, and moved `closeClients()` off the main thread during app termination.
+- **Brand identity redesign:** Replaced app icon with minimal geometric symbol-only `AppIcon.icns` (`TeleDrive-AppIcon-1024.png`) and separate Light/Dark adaptive `TeleDrive` wordmark lockup and SVG brand assets.
+- Expanded automated verification suite to 58 tests (`58 passed, 0 failed`), zero Swift 6 compiler warnings.
+
 ## [1.0.0] — 2027-01-01
 
 ### Final Release Completion
