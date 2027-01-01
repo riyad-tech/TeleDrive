@@ -25,7 +25,8 @@ let package = Package(
             path: "Sources/TeleDrive",
             exclude: [
                 "Resources/TeleDrive.entitlements",
-                "Resources/AppIcon.icns"
+                "Resources/AppIcon.icns",
+                "Resources/AppIcon-1024.png"
             ]
         ),
         .executableTarget(

@@ -9,6 +9,7 @@ settings:
     MACOSX_DEPLOYMENT_TARGET: "14.0"
     GENERATE_INFOPLIST_FILE: YES
     INFOPLIST_KEY_CFBundleDisplayName: TeleDrive
+    INFOPLIST_KEY_CFBundleIconFile: AppIcon
     INFOPLIST_KEY_LSApplicationCategoryType: public.app-category.productivity
     CODE_SIGN_ENTITLEMENTS: Sources/TeleDrive/Resources/TeleDrive.entitlements
     ENABLE_HARDENED_RUNTIME: YES
