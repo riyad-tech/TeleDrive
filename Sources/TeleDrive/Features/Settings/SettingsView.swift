@@ -5,6 +5,7 @@ struct SettingsView: View {
     @EnvironmentObject private var model: AppModel
     @AppStorage("teleDrive.theme") private var theme = "System"
     @State private var showResetAlert = false
+    @State private var pendingRestoreURL: URL?
     @State private var isBusy = false
 
     var body: some View {
@@ -75,14 +76,58 @@ struct SettingsView: View {
                     .foregroundStyle(.secondary)
             }
 
+            Section("Reliability & Backup") {
+                if let health = model.lastHealthReport {
+                    LabeledContent(
+                        "Database Health",
+                        value: health.isHealthy ? "Healthy (Schema v\(health.schemaVersion))" : "Issues detected"
+                    )
+                }
+                if let usage = model.diskUsageReport {
+                    LabeledContent("Local Managed Storage", value: usage.formattedTotal)
+                }
+                HStack {
+                    Button("Run Maintenance") {
+                        model.runStorageMaintenance()
+                    }
+                    Button("Backup Database…") {
+                        model.presentExportBackupPanel()
+                    }
+                    Button("Restore Backup…") {
+                        pendingRestoreURL = model.selectBackupURLForRestore()
+                    }
+                }
+                Text("Database backups include local folders, display names, and queues only. API credentials and Telegram session keys are never exported.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+
             Section("About") {
-                LabeledContent("Version", value: "0.5.0 (Phase 4)")
+                LabeledContent("Version", value: "0.6.0 (Phase 5)")
                 LabeledContent("Engine", value: "Telegram TDLib (1.8.71)")
             }
         }
         .formStyle(.grouped)
         .padding(20)
-        .frame(width: 540, height: 520)
+        .frame(width: 560, height: 620)
+        .confirmationDialog(
+            "Restore TeleDrive database from backup?",
+            isPresented: Binding(
+                get: { pendingRestoreURL != nil },
+                set: { if !$0 { pendingRestoreURL = nil } }
+            ),
+            titleVisibility: .visible
+        ) {
+            if let url = pendingRestoreURL {
+                Button("Restore \"\(url.lastPathComponent)\"", role: .destructive) {
+                    model.restoreDatabaseBackup(from: url, confirmed: true)
+                    pendingRestoreURL = nil
+                }
+            }
+            Button("Cancel", role: .cancel) { pendingRestoreURL = nil }
+        } message: {
+            Text("TeleDrive will save a safety snapshot of your current database before restoring. Telegram remote files are unaffected.")
+        }
         .confirmationDialog(
             "Reset Telegram account and local session?",
             isPresented: $showResetAlert,

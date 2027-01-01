@@ -26,6 +26,9 @@ public enum TeleDriveError: LocalizedError, Equatable, Sendable {
     case deletionConfirmationRequired
     case cannotRemoveSavedMessages
     case previewFileTooLarge(fileName: String, size: Int64, limit: Int64)
+    case insufficientDiskSpace(required: Int64, available: Int64)
+    case databaseCorrupted(String)
+    case incompatibleBackupVersion(backupVersion: Int, supportedVersion: Int)
     case databaseError(String)
     case tdlibError(code: Int, message: String)
     case storageDirectoryFailed(String)
@@ -84,6 +87,14 @@ public enum TeleDriveError: LocalizedError, Equatable, Sendable {
             let formattedSize = ByteCountFormatter.string(fromByteCount: size, countStyle: .file)
             let formattedLimit = ByteCountFormatter.string(fromByteCount: limit, countStyle: .file)
             return "\(fileName) (\(formattedSize)) exceeds the \(formattedLimit) automatic Quick Look cache limit. Download it first to preview."
+        case .insufficientDiskSpace(let required, let available):
+            let req = ByteCountFormatter.string(fromByteCount: required, countStyle: .file)
+            let avail = ByteCountFormatter.string(fromByteCount: available, countStyle: .file)
+            return "Not enough free disk space (needs \(req), only \(avail) available)."
+        case .databaseCorrupted(let details):
+            return "Local database integrity check failed: \(details)"
+        case .incompatibleBackupVersion(let backupVersion, let supportedVersion):
+            return "Backup schema version v\(backupVersion) is newer than this version of TeleDrive (v\(supportedVersion))."
         case .databaseError(let message):
             return "Local database error: \(message)"
         case .tdlibError(let code, let message):

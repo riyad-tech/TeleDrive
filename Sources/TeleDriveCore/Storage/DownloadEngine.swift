@@ -216,6 +216,9 @@ public final class DownloadEngine: ObservableObject {
 
         do {
             try FileManager.default.createDirectory(at: parentDir, withIntermediateDirectories: true)
+            if task.fileSize > 0 {
+                try DiskSpaceValidator.validateSpace(requiredBytes: task.fileSize, at: parentDir)
+            }
             if FileManager.default.fileExists(atPath: tempPartURL.path) {
                 try FileManager.default.removeItem(at: tempPartURL)
             }

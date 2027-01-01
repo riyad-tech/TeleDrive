@@ -90,6 +90,7 @@ public final class UploadEngine: ObservableObject {
             defer { if access { url.stopAccessingSecurityScopedResource() } }
 
             let metadata = try FileMetadataExtractor.extract(from: url, isPremium: isPremium, computeChecksum: true)
+            try DiskSpaceValidator.validateSpace(requiredBytes: metadata.fileSize, at: stagingDirectoryURL)
             let taskID = UUID()
             let stagedURL = try stageFile(from: url, taskID: taskID, fileName: metadata.fileName)
 
@@ -252,20 +253,50 @@ public final class UploadEngine: ObservableObject {
             // Do NOT mark completed here: wait strictly for Telegram's `updateMessageSendSucceeded`.
         } catch {
             let mapped = TeleDriveError.from(error)
-            if case .tdlibError(_, let message) = mapped,
-               let waitSeconds = TeleDriveError.floodWaitSeconds(from: message),
-               task.attemptCount <= maxRateLimitRetries {
+            let classification = TransferErrorClassifier.classify(mapped)
+            let policy = RetryPolicy(maxAttempts: maxRateLimitRetries)
+
+            switch classification {
+            case .rateLimited(let waitSeconds) where policy.canRetry(attempt: task.attemptCount):
+                let delay = policy.delay(forAttempt: task.attemptCount, rateLimitSeconds: waitSeconds)
+                StructuredLogger.shared.log(.warning, category: .transfer, "Upload rate limited; backing off", metadata: [
+                    "file": task.fileName,
+                    "delaySeconds": "\(Int(delay))"
+                ])
                 if var retrying = tasks.first(where: { $0.id == taskID }) {
                     retrying.status = .queued
-                    retrying.lastError = TeleDriveError.rateLimited(retryAfterSeconds: waitSeconds).localizedDescription
+                    retrying.lastError = TeleDriveError.rateLimited(retryAfterSeconds: Int(delay)).localizedDescription
                     retrying.updatedAt = Date()
                     try? database.upsertUploadTask(retrying)
                     reloadTasks()
                 }
                 activeTaskID = nil
-                try? await Task.sleep(for: .seconds(min(waitSeconds, 60)))
+                try? await Task.sleep(for: .seconds(delay))
                 scheduleQueueProcessing()
-            } else {
+
+            case .recoverable where policy.canRetry(attempt: task.attemptCount):
+                let delay = policy.delay(forAttempt: task.attemptCount)
+                StructuredLogger.shared.log(.warning, category: .transfer, "Transient upload error; retrying with backoff", metadata: [
+                    "file": task.fileName,
+                    "attempt": "\(task.attemptCount)",
+                    "delaySeconds": "\(Int(delay))"
+                ])
+                if var retrying = tasks.first(where: { $0.id == taskID }) {
+                    retrying.status = .queued
+                    retrying.lastError = mapped.localizedDescription
+                    retrying.updatedAt = Date()
+                    try? database.upsertUploadTask(retrying)
+                    reloadTasks()
+                }
+                activeTaskID = nil
+                try? await Task.sleep(for: .seconds(delay))
+                scheduleQueueProcessing()
+
+            default:
+                StructuredLogger.shared.log(.error, category: .transfer, "Upload failed permanently or retry limit reached", metadata: [
+                    "file": task.fileName,
+                    "error": mapped.localizedDescription
+                ])
                 markFailed(taskID: taskID, error: mapped.localizedDescription)
             }
         }

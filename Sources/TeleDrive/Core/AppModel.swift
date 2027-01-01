@@ -101,6 +101,12 @@ public final class AppModel: ObservableObject {
     public let preferences: AppPreferencesStore
     public let transferMetrics: TransferMetricsTracker
     public let notificationService: any UserNotificationDelivering
+    public let backgroundSyncScheduler: BackgroundSyncScheduler
+    public let backupManager: DatabaseBackupManager
+    public let maintenanceService: StorageMaintenanceService
+
+    @Published public private(set) var lastHealthReport: DatabaseHealthReport?
+    @Published public private(set) var diskUsageReport: DiskUsageReport?
 
     private var cancellables = Set<AnyCancellable>()
     private var didAutoSyncForSession = false
@@ -140,6 +146,12 @@ public final class AppModel: ObservableObject {
             storageIndex: self.storageIndex
         )
         self.previewCache = PreviewCacheManager(transport: resolvedTelegram)
+        self.backgroundSyncScheduler = BackgroundSyncScheduler(
+            transport: resolvedTelegram,
+            storageIndex: self.storageIndex
+        )
+        self.backupManager = DatabaseBackupManager()
+        self.maintenanceService = StorageMaintenanceService(database: resolvedDB)
 
         // Hydrate persisted preferences.
         self.themeChoice = preferences.theme.rawValue
@@ -160,6 +172,8 @@ public final class AppModel: ObservableObject {
         reloadFolders()
         refreshVisibleFiles()
         refreshOperationHistory()
+        self.lastHealthReport = try? resolvedDB.sqlite.checkHealth()
+        self.diskUsageReport = maintenanceService.measureDiskUsage()
     }
 
     private func bindServices() {
@@ -302,6 +316,7 @@ public final class AppModel: ObservableObject {
             statusMessage = "Connected as \(profile.displayName)."
             if !didAutoSyncForSession {
                 didAutoSyncForSession = true
+                backgroundSyncScheduler.start()
                 Task {
                     _ = await notificationService.requestPermissionIfNeeded()
                     await refreshFiles(fullReconcile: false)
@@ -745,10 +760,79 @@ public final class AppModel: ObservableObject {
     }
 
     public func shutdown() {
+        backgroundSyncScheduler.stop()
+        _ = try? database.sqlite.checkpointWAL(truncate: true)
         telegram.shutdown()
+        StructuredLogger.shared.log(.info, category: .recovery, "TeleDrive completed graceful shutdown")
+    }
+
+    public func handleSystemSleep() {
+        backgroundSyncScheduler.handleSystemSleep()
+    }
+
+    public func handleSystemWake() {
+        backgroundSyncScheduler.handleSystemWake()
+    }
+
+    public func runStorageMaintenance() {
+        do {
+            let report = try maintenanceService.runMaintenance()
+            lastHealthReport = report.healthReport
+            diskUsageReport = report.diskUsageAfter
+            statusMessage = "Maintenance complete: DB \(report.healthReport.isHealthy ? "healthy" : "needs repair"), \(report.orphanedMetadataRepaired) orphan(s) repaired, \(report.orphanedStagingDirectoriesRemoved) temp folder(s) cleaned."
+        } catch {
+            errorBanner = "Maintenance failed: \(error.localizedDescription)"
+        }
+    }
+
+    public func presentExportBackupPanel() {
+        let panel = NSSavePanel()
+        panel.title = "Export TeleDrive Database Backup"
+        panel.nameFieldStringValue = "TeleDrive-Backup.sqlite"
+        panel.canCreateDirectories = true
+
+        if panel.runModal() == .OK, let url = panel.url {
+            do {
+                let info = try backupManager.createBackup(from: database, destinationURL: url)
+                statusMessage = "Database backup saved to \(info.url.lastPathComponent) (schema v\(info.schemaVersion))."
+            } catch {
+                errorBanner = "Backup failed: \(error.localizedDescription)"
+            }
+        }
+    }
+
+    public func selectBackupURLForRestore() -> URL? {
+        let panel = NSOpenPanel()
+        panel.title = "Choose TeleDrive Database Backup to Restore"
+        panel.prompt = "Select Backup"
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = false
+        panel.allowsMultipleSelection = false
+        return panel.runModal() == .OK ? panel.url : nil
+    }
+
+    public func restoreDatabaseBackup(from backupURL: URL, confirmed: Bool) {
+        guard database.sqlite.path != ":memory:" else {
+            errorBanner = "Cannot restore over an in-memory database."
+            return
+        }
+        do {
+            let liveURL = URL(fileURLWithPath: database.sqlite.path)
+            _ = try backupManager.restoreBackup(from: backupURL, to: liveURL, confirmed: confirmed)
+            storageIndex.loadCachedState()
+            reloadFolders()
+            refreshVisibleFiles()
+            refreshOperationHistory()
+            lastHealthReport = try? database.sqlite.checkHealth()
+            diskUsageReport = maintenanceService.measureDiskUsage()
+            statusMessage = "Restored database from \(backupURL.lastPathComponent). Restart TeleDrive for full reload."
+        } catch {
+            errorBanner = "Restore failed: \(error.localizedDescription)"
+        }
     }
 
     private func clearLocalStorageState() {
+        backgroundSyncScheduler.stop()
         uploadEngine.resetLocalQueue()
         downloadEngine.resetLocalQueue()
         storageIndex.resetLocalIndex()

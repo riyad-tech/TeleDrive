@@ -1000,6 +1000,205 @@ struct TeleDriveVerificationRunner {
             try assertTrue(DriveSection.allCases.contains(.transfers))
         }
 
+        // ============================================================
+        // MARK: - Phase 5 Tests (Reliability, Integrity, WAL, Backup/Restore, Recovery, Logging)
+        // ============================================================
+
+        await run("Phase 5 | SQLiteDatabase: health check, WAL checkpoint, and concurrent access safety") {
+            let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("TDSQLiteWAL-\(UUID().uuidString)", isDirectory: true)
+            try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+            defer { try? FileManager.default.removeItem(at: tempDir) }
+
+            let dbPath = tempDir.appendingPathComponent("live.sqlite").path
+            let db = try StorageDatabase(path: dbPath)
+
+            // Concurrent writes across multiple tasks.
+            try await withThrowingTaskGroup(of: Void.self) { group in
+                for i in 1...20 {
+                    group.addTask {
+                        let file = DriveFile(
+                            id: Int64(i), chatID: 42, telegramMessageID: Int64(i), telegramFileID: i,
+                            name: "concurrent-\(i).bin", size: Int64(i * 100), mimeType: "application/octet-stream",
+                            modifiedAt: Foundation.Date()
+                        )
+                        try db.upsertFiles([file])
+                    }
+                }
+                try await group.waitForAll()
+            }
+
+            try assertEqual(try db.fetchFiles(chatID: 42).count, 20)
+            let wal = try db.sqlite.checkpointWAL(truncate: true)
+            try assertEqual(wal.busy, 0)
+            try db.sqlite.optimize()
+
+            let health = try db.sqlite.checkHealth()
+            try assertTrue(health.isHealthy)
+            try assertEqual(health.foreignKeyViolationCount, 0)
+            try assertEqual(health.schemaVersion, 2)
+        }
+
+        await run("Phase 5 | DatabaseBackupManager: online backup, validation, rotation, restore confirmation, and quarantine") {
+            let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("TDBackup-\(UUID().uuidString)", isDirectory: true)
+            try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+            defer { try? FileManager.default.removeItem(at: tempDir) }
+
+            let liveURL = tempDir.appendingPathComponent("live.sqlite")
+            let backupsDir = tempDir.appendingPathComponent("Backups", isDirectory: true)
+            let logger = StructuredLogger(logFileURL: tempDir.appendingPathComponent("test.jsonl"))
+            let manager = DatabaseBackupManager(backupsDirectoryURL: backupsDir, maxRetainedBackups: 2, logger: logger)
+
+            let db = try StorageDatabase(path: liveURL.path)
+            try db.upsertDestination(StorageDestination(chatID: 42, title: "Saved Messages", kind: .savedMessages, isDefault: true))
+            try db.upsertFiles([
+                DriveFile(id: 1, chatID: 42, telegramMessageID: 1, telegramFileID: 10, name: "important.pdf", size: 4096, mimeType: "application/pdf", modifiedAt: Foundation.Date())
+            ])
+
+            // Create validated online backup.
+            let backup = try manager.createBackup(from: db, destinationURL: tempDir.appendingPathComponent("manual.sqlite"))
+            let validation = try manager.validateBackup(at: backup.url)
+            try assertTrue(validation.isValid)
+            try assertEqual(validation.fileCount, 1)
+            try assertEqual(validation.schemaVersion, 2)
+
+            // Reject future incompatible schema version.
+            let futureURL = tempDir.appendingPathComponent("future.sqlite")
+            try FileManager.default.copyItem(at: backup.url, to: futureURL)
+            let futureDB = try SQLiteDatabase(path: futureURL.path)
+            try futureDB.execute("INSERT INTO schema_migrations (version, name, applied_at) VALUES (999, 'future', 1);")
+            try assertThrows(TeleDriveError.incompatibleBackupVersion(backupVersion: 999, supportedVersion: DatabaseBackupManager.latestSupportedSchemaVersion)) {
+                _ = try manager.validateBackup(at: futureURL)
+            }
+
+            // Mutate live DB (delete file), then restore with confirmation -> data returns + pre-restore snapshot created.
+            try db.deleteFiles(chatID: 42, messageIDs: [1])
+            try assertEqual(try db.fetchFiles(chatID: 42).count, 0)
+
+            try assertThrows(TeleDriveError.deletionConfirmationRequired) {
+                _ = try manager.restoreBackup(from: backup.url, to: liveURL, confirmed: false)
+            }
+            let safetySnapshot = try manager.restoreBackup(from: backup.url, to: liveURL, confirmed: true)
+            try assertTrue(safetySnapshot != nil && FileManager.default.fileExists(atPath: safetySnapshot!.path))
+
+            let reopened = try StorageDatabase(path: liveURL.path)
+            try assertEqual(try reopened.fetchFiles(chatID: 42).count, 1)
+
+            // Quarantine preserves corrupted DB file instead of deleting it.
+            let corruptURL = tempDir.appendingPathComponent("bad.sqlite")
+            try Data("not-a-sqlite-db".utf8).write(to: corruptURL)
+            let quarantined = try manager.quarantineCorruptedDatabase(at: corruptURL)
+            try assertTrue(!FileManager.default.fileExists(atPath: corruptURL.path))
+            try assertTrue(FileManager.default.fileExists(atPath: quarantined.path))
+        }
+
+        await run("Phase 5 | RetryPolicy, TransferErrorClassifier, and DiskSpaceValidator") {
+            let policy = RetryPolicy(maxAttempts: 4, baseDelaySeconds: 2, maxDelaySeconds: 10, jitterFraction: 0.25)
+            try assertTrue(policy.canRetry(attempt: 1))
+            try assertTrue(!policy.canRetry(attempt: 4))
+            try assertEqual(policy.delay(forAttempt: 1, randomUnit: 0.0), 2.0)
+            try assertEqual(policy.delay(forAttempt: 2, randomUnit: 0.0), 4.0)
+            try assertEqual(policy.delay(forAttempt: 3, randomUnit: 0.0), 8.0)
+            try assertEqual(policy.delay(forAttempt: 4, randomUnit: 0.0), 10.0) // capped
+            try assertEqual(policy.delay(forAttempt: 1, rateLimitSeconds: 7, randomUnit: 0.0), 7.0)
+
+            try assertEqual(TransferErrorClassifier.classify(.tdlibError(code: 429, message: "FLOOD_WAIT_15")), .rateLimited(seconds: 15))
+            try assertEqual(TransferErrorClassifier.classify(.tdlibError(code: 503, message: "SERVICE_UNAVAILABLE")), .recoverable)
+            try assertEqual(TransferErrorClassifier.classify(.fileNotFound("missing.pdf")), .permanent)
+            try assertEqual(TransferErrorClassifier.classify(.fileIntegrityMismatch(fileName: "x.bin")), .permanent)
+
+            // Impossible disk space requirement throws insufficientDiskSpace.
+            do {
+                try DiskSpaceValidator.validateSpace(requiredBytes: Int64.max / 2, at: FileManager.default.temporaryDirectory)
+                throw TestFailure(description: "Expected insufficientDiskSpace error")
+            } catch let error as TeleDriveError {
+                if case .insufficientDiskSpace = error {
+                    // expected
+                } else {
+                    throw TestFailure(description: "Unexpected TeleDriveError: \(error)")
+                }
+            }
+        }
+
+        await run("Phase 5 | Interrupted download crash recovery never assumes completion") {
+            let db = try StorageDatabase(path: ":memory:")
+            let interrupted = DownloadTaskRecord(
+                chatID: 42, telegramMessageID: 10, telegramFileID: 50,
+                fileName: "partial.bin", fileSize: 1000, destinationPath: "/tmp/partial.bin",
+                status: .inProgress, bytesDownloaded: 500
+            )
+            try db.upsertDownloadTask(interrupted)
+
+            let transport = TestStorageTransport()
+            let engine = DownloadEngine(transport: transport, database: db)
+            let recovered = engine.tasks.first(where: { $0.id == interrupted.id })
+            try assertEqual(recovered?.status, .failed)
+            try assertTrue(recovered?.lastError?.contains("interrupted") == true)
+        }
+
+        await run("Phase 5 | BackgroundSyncScheduler: sleep/wake pause, start/stop, and checkpoint recovery") {
+            let db = try StorageDatabase(path: ":memory:")
+            let transport = TestStorageTransport()
+            let index = TelegramStorageIndex(transport: transport, database: db)
+            let logger = StructuredLogger(logFileURL: FileManager.default.temporaryDirectory.appendingPathComponent("sync-\(UUID().uuidString).jsonl"))
+            let scheduler = BackgroundSyncScheduler(transport: transport, storageIndex: index, intervalSeconds: 60, logger: logger)
+
+            scheduler.start()
+            try assertTrue(scheduler.isRunning)
+            scheduler.handleSystemSleep()
+            try assertTrue(scheduler.isPausedForSleep)
+            scheduler.handleSystemWake()
+            try assertTrue(!scheduler.isPausedForSleep)
+            scheduler.stop()
+            try assertTrue(!scheduler.isRunning)
+        }
+
+        await run("Phase 5 | StorageMaintenanceService: cleans orphaned staging without touching active uploads") {
+            let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("TDMaint-\(UUID().uuidString)", isDirectory: true)
+            try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+            defer { try? FileManager.default.removeItem(at: tempDir) }
+
+            let db = try StorageDatabase(path: tempDir.appendingPathComponent("teledrive.sqlite").path)
+            let stagingDir = tempDir.appendingPathComponent("Staging", isDirectory: true)
+            let activeID = UUID()
+            let orphanID = UUID()
+
+            try FileManager.default.createDirectory(at: stagingDir.appendingPathComponent(activeID.uuidString), withIntermediateDirectories: true)
+            try FileManager.default.createDirectory(at: stagingDir.appendingPathComponent(orphanID.uuidString), withIntermediateDirectories: true)
+
+            let activeTask = UploadTaskRecord(id: activeID, chatID: 42, sourcePath: "/tmp/a", fileName: "a", fileSize: 10, mimeType: "text/plain", status: .queued)
+            try db.upsertUploadTask(activeTask)
+
+            let maintenance = StorageMaintenanceService(
+                database: db,
+                appSupportRootURL: tempDir,
+                logger: StructuredLogger(logFileURL: tempDir.appendingPathComponent("maint.jsonl"))
+            )
+            let report = try maintenance.runMaintenance()
+            try assertTrue(report.healthReport.isHealthy)
+            try assertEqual(report.orphanedStagingDirectoriesRemoved, 1)
+            try assertTrue(FileManager.default.fileExists(atPath: stagingDir.appendingPathComponent(activeID.uuidString).path))
+            try assertTrue(!FileManager.default.fileExists(atPath: stagingDir.appendingPathComponent(orphanID.uuidString).path))
+        }
+
+        await run("Phase 5 | StructuredLogger & LogSanitizer: redacts secrets and never logs credentials") {
+            let tempLog = FileManager.default.temporaryDirectory.appendingPathComponent("TDLog-\(UUID().uuidString).jsonl")
+            defer { try? FileManager.default.removeItem(at: tempLog) }
+
+            let logger = StructuredLogger(logFileURL: tempLog)
+            logger.log(.info, category: .auth, "Auth check api_hash=0123456789abcdef0123456789abcdef password=MySecretPassword123 otp=998877", metadata: [
+                "apiHash": "0123456789abcdef0123456789abcdef",
+                "password": "MySecretPassword123",
+                "safeField": "connected"
+            ])
+
+            let raw = try String(contentsOf: tempLog, encoding: .utf8)
+            try assertTrue(!raw.contains("0123456789abcdef0123456789abcdef"))
+            try assertTrue(!raw.contains("MySecretPassword123"))
+            try assertTrue(!raw.contains("998877"))
+            try assertTrue(raw.contains("[REDACTED]"))
+            try assertTrue(raw.contains("connected"))
+        }
+
         print("\nResults: \(passed) passed, \(failed) failed")
         if failed > 0 {
             exit(1)

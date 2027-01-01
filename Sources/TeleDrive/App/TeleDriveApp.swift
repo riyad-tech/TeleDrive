@@ -22,6 +22,12 @@ struct TeleDriveApp: App {
                 .onReceive(NotificationCenter.default.publisher(for: NSApplication.willTerminateNotification)) { _ in
                     appModel.shutdown()
                 }
+                .onReceive(NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.willSleepNotification)) { _ in
+                    appModel.handleSystemSleep()
+                }
+                .onReceive(NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.didWakeNotification)) { _ in
+                    appModel.handleSystemWake()
+                }
         }
         .defaultSize(width: 1120, height: 720)
         .windowStyle(.titleBar)

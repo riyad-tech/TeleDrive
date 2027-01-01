@@ -42,6 +42,32 @@ public struct SQLiteRow: Sendable {
     }
 }
 
+public struct DatabaseHealthReport: Equatable, Sendable {
+    public let isHealthy: Bool
+    public let integrityMessages: [String]
+    public let foreignKeyViolationCount: Int
+    public let schemaVersion: Int
+
+    public init(isHealthy: Bool, integrityMessages: [String], foreignKeyViolationCount: Int, schemaVersion: Int) {
+        self.isHealthy = isHealthy
+        self.integrityMessages = integrityMessages
+        self.foreignKeyViolationCount = foreignKeyViolationCount
+        self.schemaVersion = schemaVersion
+    }
+}
+
+public struct WALCheckpointResult: Equatable, Sendable {
+    public let busy: Int
+    public let logFrames: Int
+    public let checkpointedFrames: Int
+
+    public init(busy: Int, logFrames: Int, checkpointedFrames: Int) {
+        self.busy = busy
+        self.logFrames = logFrames
+        self.checkpointedFrames = checkpointedFrames
+    }
+}
+
 public struct SQLiteMigration: Sendable {
     public let version: Int
     public let name: String
@@ -164,6 +190,104 @@ public final class SQLiteDatabase: @unchecked Sendable {
         return rows.first?.int("max_version") ?? 0
     }
 
+    /// Runs `PRAGMA integrity_check` and `PRAGMA foreign_key_check` to verify database health.
+    public func checkHealth() throws -> DatabaseHealthReport {
+        lock.lock()
+        defer { lock.unlock() }
+
+        let integrityRows = try queryUnlocked("PRAGMA integrity_check;")
+        let messages = integrityRows.compactMap { row -> String? in
+            row.string("integrity_check")
+        }
+        let fkRows = try queryUnlocked("PRAGMA foreign_key_check;")
+        let versionRows = (try? queryUnlocked("SELECT MAX(version) AS max_version FROM schema_migrations;")) ?? []
+        let version = versionRows.first?.int("max_version") ?? 0
+        let integrityOK = messages.count == 1 && messages.first?.lowercased() == "ok"
+        let isHealthy = integrityOK && fkRows.isEmpty
+
+        return DatabaseHealthReport(
+            isHealthy: isHealthy,
+            integrityMessages: messages,
+            foreignKeyViolationCount: fkRows.count,
+            schemaVersion: version
+        )
+    }
+
+    /// Checkpoints the SQLite WAL file back into the main database.
+    @discardableResult
+    public func checkpointWAL(truncate: Bool = false) throws -> WALCheckpointResult {
+        lock.lock()
+        defer { lock.unlock() }
+
+        guard path != ":memory:" else {
+            return WALCheckpointResult(busy: 0, logFrames: 0, checkpointedFrames: 0)
+        }
+        let mode = truncate ? "TRUNCATE" : "PASSIVE"
+        let rows = try queryUnlocked("PRAGMA wal_checkpoint(\(mode));")
+        guard let row = rows.first else {
+            return WALCheckpointResult(busy: 0, logFrames: 0, checkpointedFrames: 0)
+        }
+        return WALCheckpointResult(
+            busy: row.int("busy") ?? 0,
+            logFrames: row.int("log") ?? 0,
+            checkpointedFrames: row.int("checkpointed") ?? 0
+        )
+    }
+
+    public func optimize() throws {
+        try execute("PRAGMA optimize;")
+    }
+
+    /// Performs a consistent online backup using SQLite's native C `sqlite3_backup` API (WAL-safe).
+    public func backup(to destinationPath: String) throws {
+        lock.lock()
+        defer { lock.unlock() }
+
+        guard let sourceDB = db else {
+            throw TeleDriveError.databaseError("Source database is closed.")
+        }
+
+        let parent = URL(fileURLWithPath: destinationPath).deletingLastPathComponent()
+        try FileManager.default.createDirectory(
+            at: parent,
+            withIntermediateDirectories: true,
+            attributes: [.posixPermissions: 0o700]
+        )
+
+        var destDB: OpaquePointer?
+        let openResult = sqlite3_open_v2(
+            destinationPath,
+            &destDB,
+            SQLITE_OPEN_CREATE | SQLITE_OPEN_READWRITE | SQLITE_OPEN_FULLMUTEX,
+            nil
+        )
+        guard openResult == SQLITE_OK, let destHandle = destDB else {
+            let msg = destDB.flatMap { String(cString: sqlite3_errmsg($0)) } ?? "sqlite3_open_v2 failed (\(openResult))"
+            if let destDB { sqlite3_close(destDB) }
+            throw TeleDriveError.databaseError(msg)
+        }
+        defer { sqlite3_close(destHandle) }
+
+        guard let backupHandle = sqlite3_backup_init(destHandle, "main", sourceDB, "main") else {
+            throw TeleDriveError.databaseError(String(cString: sqlite3_errmsg(destHandle)))
+        }
+        defer { sqlite3_backup_finish(backupHandle) }
+
+        while true {
+            let step = sqlite3_backup_step(backupHandle, 64)
+            if step == SQLITE_DONE {
+                break
+            } else if step == SQLITE_OK || step == SQLITE_BUSY || step == SQLITE_LOCKED {
+                if step == SQLITE_BUSY || step == SQLITE_LOCKED {
+                    usleep(10_000)
+                }
+                continue
+            } else {
+                throw TeleDriveError.databaseError("SQLite backup failed with code \(step).")
+            }
+        }
+    }
+
     // MARK: - Internal Unlocked Helpers
 
     public func executeUnlocked(_ sql: String, bindings: [SQLiteValue] = []) throws {
@@ -175,8 +299,18 @@ public final class SQLiteDatabase: @unchecked Sendable {
         defer { sqlite3_finalize(stmt) }
         try bind(bindings, to: stmt)
 
-        let stepResult = sqlite3_step(stmt)
-        guard stepResult == SQLITE_DONE || stepResult == SQLITE_ROW else {
+        var attempts = 0
+        while true {
+            let stepResult = sqlite3_step(stmt)
+            if stepResult == SQLITE_DONE || stepResult == SQLITE_ROW {
+                return
+            }
+            if (stepResult == SQLITE_BUSY || stepResult == SQLITE_LOCKED) && attempts < 5 {
+                attempts += 1
+                sqlite3_reset(stmt)
+                usleep(UInt32(attempts * 15_000))
+                continue
+            }
             throw TeleDriveError.databaseError(String(cString: sqlite3_errmsg(db)))
         }
     }
