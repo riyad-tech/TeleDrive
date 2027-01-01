@@ -4,6 +4,7 @@ import TeleDriveCore
 struct SettingsView: View {
     @EnvironmentObject private var model: AppModel
     @AppStorage("teleDrive.theme") private var theme = "System"
+    @AppStorage(AppPreferencesStore.Keys.showMenuBarExtra) private var showMenuBarExtra = true
     @State private var showResetAlert = false
     @State private var pendingRestoreURL: URL?
     @State private var isBusy = false
@@ -19,7 +20,7 @@ struct SettingsView: View {
                 .pickerStyle(.segmented)
                 .onChange(of: theme) { _, value in model.themeChoice = value }
 
-                Toggle("Show Menu Bar Extra", isOn: $model.showMenuBarExtra)
+                Toggle("Show Menu Bar Extra", isOn: $showMenuBarExtra)
                 Toggle("Enable macOS Notifications", isOn: $model.notificationsEnabled)
                 Toggle("Track Recently Opened Files", isOn: $model.trackRecentlyOpened)
             }

@@ -5,6 +5,20 @@ import TeleDriveCore
 @main
 struct TeleDriveApp: App {
     @StateObject private var appModel = AppModel()
+    @AppStorage(AppPreferencesStore.Keys.showMenuBarExtra) private var showMenuBarExtra = true
+
+    /// Deduplicating binding prevents macOS `MenuBarExtraController` KVO write-backs from
+    /// triggering infinite SwiftUI AttributeGraph invalidation loops.
+    private var safeMenuBarBinding: Binding<Bool> {
+        Binding(
+            get: { showMenuBarExtra },
+            set: { newValue in
+                if showMenuBarExtra != newValue {
+                    showMenuBarExtra = newValue
+                }
+            }
+        )
+    }
 
     var body: some Scene {
         WindowGroup("TeleDrive", id: "main") {
@@ -88,10 +102,8 @@ struct TeleDriveApp: App {
 
         MenuBarExtra(
             "TeleDrive",
-            systemImage: appModel.activeUploads.isEmpty && appModel.activeDownloads.isEmpty
-                ? "paperplane.fill"
-                : "arrow.up.arrow.down.circle.fill",
-            isInserted: $appModel.showMenuBarExtra
+            systemImage: "cloud.fill",
+            isInserted: safeMenuBarBinding
         ) {
             MenuBarExtraView()
                 .environmentObject(appModel)

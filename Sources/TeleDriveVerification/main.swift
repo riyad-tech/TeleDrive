@@ -1540,6 +1540,68 @@ struct TeleDriveVerificationRunner {
             }
         }
 
+        await run("Startup | StartupState transitions and off-main-thread health & disk scan") {
+            try assertTrue(!StartupState.initializing.isReady)
+            try assertTrue(!StartupState.loadingDatabase.isReady)
+            try assertTrue(!StartupState.restoringSession.isReady)
+            try assertTrue(StartupState.ready.isReady)
+            try assertEqual(StartupState.degraded("DB issue").statusText, "DB issue")
+
+            let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("TDStartup-\(UUID().uuidString)", isDirectory: true)
+            try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+            defer { try? FileManager.default.removeItem(at: tempDir) }
+
+            let db = try StorageDatabase(path: tempDir.appendingPathComponent("startup.sqlite").path)
+            let maintenance = StorageMaintenanceService(
+                database: db,
+                appSupportRootURL: tempDir,
+                logger: StructuredLogger(logFileURL: tempDir.appendingPathComponent("startup.jsonl"))
+            )
+
+            // Verify health check & disk usage measurement execute cleanly on a detached utility task.
+            let (health, usage) = await Task.detached(priority: .utility) { () -> (DatabaseHealthReport?, DiskUsageReport) in
+                let report = try? db.sqlite.checkHealth()
+                let disk = maintenance.measureDiskUsage()
+                return (report, disk)
+            }.value
+
+            try assertTrue(health?.isHealthy == true)
+            try assertTrue(usage.databaseBytes >= 0)
+        }
+
+        await run("Startup | Large local index (1,000 files) opens and queries within startup budget") {
+            let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("TDStartupIndex-\(UUID().uuidString)", isDirectory: true)
+            try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+            defer { try? FileManager.default.removeItem(at: tempDir) }
+
+            let dbPath = tempDir.appendingPathComponent("index.sqlite").path
+            let db = try StorageDatabase(path: dbPath)
+            try db.upsertDestination(StorageDestination(chatID: 99, title: "Saved Messages", kind: .savedMessages, isDefault: true))
+            let now = Foundation.Date()
+            var batch: [DriveFile] = []
+            batch.reserveCapacity(1000)
+            for i in 1...1000 {
+                batch.append(DriveFile(
+                    id: Int64(i),
+                    chatID: 99,
+                    telegramMessageID: Int64(i),
+                    telegramFileID: i,
+                    name: "startup_doc_\(i).pdf",
+                    size: Int64(i) * 1024,
+                    mimeType: "application/pdf",
+                    modifiedAt: now.addingTimeInterval(Double(-i))
+                ))
+            }
+            try db.upsertFiles(batch)
+
+            let start = CFAbsoluteTimeGetCurrent()
+            let reopened = try StorageDatabase(path: dbPath)
+            let loaded = try reopened.fetchFiles(chatID: 99)
+            let elapsedMs = (CFAbsoluteTimeGetCurrent() - start) * 1000.0
+            try assertEqual(loaded.count, 1000)
+            try assertTrue(elapsedMs < 500.0)
+        }
+
         print("\nResults: \(counters.passed) passed, \(counters.failed) failed")
         if counters.failed > 0 {
             exit(1)

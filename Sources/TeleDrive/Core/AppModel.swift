@@ -70,6 +70,7 @@ public final class AppModel: ObservableObject {
     @Published public private(set) var pinnedFolderIDs: Set<UUID> = []
     @Published public private(set) var recentlyOpenedKeys: [String] = []
 
+    @Published public private(set) var startupState: StartupState = .initializing
     @Published public private(set) var authState: TelegramAuthState = .unconfigured
     @Published public private(set) var connectionState: TelegramConnectionState = .disconnected
     @Published public private(set) var isConnected = false
@@ -120,6 +121,7 @@ public final class AppModel: ObservableObject {
     @Published public private(set) var diskUsageReport: DiskUsageReport?
 
     private var cancellables = Set<AnyCancellable>()
+    private var hasBootstrapped = false
     private var didAutoSyncForSession = false
     private var previousUploadStatuses: [UUID: TransferStatus] = [:]
     private var previousDownloadStatuses: [UUID: TransferStatus] = [:]
@@ -185,8 +187,8 @@ public final class AppModel: ObservableObject {
         reloadFolders()
         refreshVisibleFiles()
         refreshOperationHistory()
-        self.lastHealthReport = try? resolvedDB.sqlite.checkHealth()
-        self.diskUsageReport = maintenanceService.measureDiskUsage()
+        // Keep init() fast and non-blocking: database health checks, recursive disk usage scans,
+        // and Telegram session restoration run asynchronously in `bootstrap()`.
     }
 
     private func bindServices() {
@@ -749,8 +751,40 @@ public final class AppModel: ObservableObject {
 
     // MARK: - Lifecycle & Auth Actions
 
-    public func bootstrap() async {
-        await telegram.restoreSessionIfConfigured()
+    /// Non-blocking staged startup pipeline. Safe to call repeatedly; prevents duplicate initialization.
+    public func bootstrap(forceRetry: Bool = false) async {
+        if hasBootstrapped && !forceRetry { return }
+        hasBootstrapped = true
+
+        startupState = .loadingDatabase
+        let db = self.database
+        let maintenance = self.maintenanceService
+        let (health, usage) = await Task.detached(priority: .utility) { () -> (DatabaseHealthReport?, DiskUsageReport) in
+            let healthReport = try? db.sqlite.checkHealth()
+            let diskReport = maintenance.measureDiskUsage()
+            return (healthReport, diskReport)
+        }.value
+
+        lastHealthReport = health
+        diskUsageReport = usage
+
+        var degradedReason: String?
+        if let health, !health.isHealthy {
+            degradedReason = "Local database integrity check reported issues. Run Maintenance in Settings."
+            errorBanner = degradedReason
+        }
+
+        startupState = .restoringSession
+        // Restore Telegram session asynchronously without blocking UI interaction.
+        Task { @MainActor [weak self] in
+            await self?.telegram.restoreSessionIfConfigured()
+        }
+
+        if let degradedReason {
+            startupState = .degraded(degradedReason)
+        } else {
+            startupState = .ready
+        }
     }
 
     public func connect() {

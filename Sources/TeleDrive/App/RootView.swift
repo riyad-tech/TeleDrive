@@ -88,15 +88,37 @@ struct RootView: View {
 
     @ViewBuilder
     private var detailContent: some View {
-        switch model.selectedSection {
-        case .dashboard:
-            DashboardView()
-        case .allFiles, .recent, .favorites, .largeFiles, .duplicates:
-            FileBrowserView()
-        case .transfers:
-            TransferCenterView()
-        case .activity:
-            StorageActivityView()
+        VStack(spacing: 0) {
+            if case .degraded(let reason) = model.startupState {
+                HStack(spacing: 10) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .foregroundStyle(.orange)
+                    Text(reason)
+                        .font(.callout)
+                        .lineLimit(2)
+                    Spacer()
+                    Button("Retry") {
+                        Task { await model.bootstrap(forceRetry: true) }
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 8)
+                .background(Color.orange.opacity(0.12))
+                Divider()
+            }
+
+            switch model.selectedSection {
+            case .dashboard:
+                DashboardView()
+            case .allFiles, .recent, .favorites, .largeFiles, .duplicates:
+                FileBrowserView()
+            case .transfers:
+                TransferCenterView()
+            case .activity:
+                StorageActivityView()
+            }
         }
     }
 
