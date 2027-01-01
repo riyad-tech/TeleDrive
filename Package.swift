@@ -23,7 +23,10 @@ let package = Package(
             name: "TeleDrive",
             dependencies: ["TeleDriveCore"],
             path: "Sources/TeleDrive",
-            exclude: ["Resources/TeleDrive.entitlements"]
+            exclude: [
+                "Resources/TeleDrive.entitlements",
+                "Resources/AppIcon.icns"
+            ]
         ),
         .executableTarget(
             name: "TeleDriveVerification",

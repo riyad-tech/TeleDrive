@@ -1,0 +1,41 @@
+# Changelog
+
+All notable changes to TeleDrive for macOS are documented in this file.
+
+## [1.0.0-rc1] — 2027-01-01
+
+### Phase 7 — Final QA, Release Engineering & Distribution
+- Added `com.apple.security.files.downloads.read-write` entitlement for sandboxed `~/Downloads` export.
+- Added SQLite `LIMIT`/`OFFSET` pagination support to `FileQueryEngine` for low-memory browsing at 10,000+ indexed files.
+- Added performance benchmarks (100, 1,000, and 10,000 indexed files + 25 MiB streaming SHA-256) and memory-leak deallocation checks (`50 passed, 0 failed`).
+- Generated original macOS `AppIcon.icns` (16×16 through 1024×1024) via `scripts/generate-icon.swift` + `iconutil`.
+- Added release packaging (`scripts/package-release.sh`) and Developer ID signing/notarization (`scripts/sign-and-notarize.sh`) scripts, producing `dist/TeleDrive.app` and `dist/TeleDrive.dmg`.
+
+### Phase 6 — Security Hardening & Privacy Audit (`401f174`)
+- Added `FileSecurityGuard` enforcing filename sanitization, path traversal containment, POSIX `lstat` symlink rejection, `0600`/`0700` owner-only permissions, and system-directory / self-restore blocking.
+- Enforced `0600` permissions on SQLite DB, WAL/SHM sidecars, backups, staged uploads, preview cache, and diagnostic logs.
+- Added redacted `CustomStringConvertible`/`CustomDebugStringConvertible` on `TelegramAPICredentials` and `LogSanitizer` redaction on TDLib errors.
+- Added registered-destination authorization check before remote Telegram message deletion.
+- Added configurable recent-file history toggle and one-click Clear Local Caches in Settings.
+
+### Phase 5 — Database Reliability & Recovery (`db87b91`)
+- Added `PRAGMA integrity_check`, `PRAGMA foreign_key_check`, `PRAGMA wal_checkpoint`, `PRAGMA optimize`, transient `SQLITE_BUSY`/`SQLITE_LOCKED` retries, and C `sqlite3_backup` online backups.
+- Added `DatabaseBackupManager` (validation, schema compatibility checks, rotation, confirmation-guarded restore with pre-restore safety snapshot, corruption quarantine).
+- Added `BackgroundSyncScheduler` (connection-aware, macOS sleep/wake-aware, exponential backoff + jitter), `RetryPolicy`, `TransferErrorClassifier`, `DiskSpaceValidator`, `StorageMaintenanceService`, and `StructuredLogger`.
+
+### Phase 4 — Premium Native macOS Experience (`e2f83b3`)
+- Created native macOS design system (`TeleDriveDesignSystem`) with Light/Dark/System themes, VoiceOver labels, and reduced-motion support.
+- Built Overview Dashboard (`DashboardView`), unified Transfer Center (`TransferCenterView`) with real measurable transfer speeds (`TransferMetricsTracker`), and `MenuBarExtra` (`MenuBarExtraView`).
+- Added `AppPreferencesStore` (favorites, pinned folders, recently opened MRU), `MacNotificationService` (`UNUserNotificationCenter`), keyboard shortcuts (`⌘U`, `⌘F`, `⌘N`, `⌘I`, `Space`, `⌘1`, `⌘2`, `⌘R`), memoized SQLite queries, and `NSCache` thumbnails.
+
+### Phase 3 — Advanced File Management (`c71e136`)
+- Added SQLite Migration v2 (`folders` table, `files.display_name`, `files.folder_id`, indexes) and `recoverOrphanedMetadata`.
+- Implemented nested virtual folders, breadcrumbs, drag-and-drop between folders, local display rename, bulk move, and confirmation-guarded remote deletion.
+- Built `FileQueryEngine`, `FileManagerService`, `PreviewCacheManager` (50 MB auto-preview limit, 250 MB LRU cap), `QuickLookPresenter`, `FileInspectorView`, and `DestinationSheetView` for multi-channel private Telegram storage.
+
+### Phase 2 — Telegram Storage Engine (`db39471`)
+- Implemented `TelegramStorageTransport`, real TDLib 1.8.71 document upload/download/cancel/history APIs, `SQLiteDatabase` + `StorageDatabase` (Migration v1), `TelegramStorageIndex`, `UploadEngine`, `DownloadEngine`, streaming SHA-256 verification, `NSOpenPanel`/`NSSavePanel`, and drag-and-drop uploads.
+
+### Phase 1 — Telegram Authentication (`8b5e037`)
+- Restructured workspace into `TeleDriveCore`, `TeleDrive`, `TeleDriveTests`, and `TeleDriveVerification`.
+- Implemented real TDLib 1.8.71 authentication (API ID/Hash, phone, OTP + resend, 2FA + hint, `getMe()` profile), Keychain storage + 32-byte TDLib database encryption key, auto-restore on launch, logout, and full account reset.

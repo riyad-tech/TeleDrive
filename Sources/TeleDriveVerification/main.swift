@@ -167,17 +167,20 @@ func assertThrowsAsync<E: Swift.Error & Equatable>(_ expected: E, _ block: @Main
 @main
 struct TeleDriveVerificationRunner {
     static func main() async {
-        var passed = 0
-        var failed = 0
+        final class Counters {
+            var passed = 0
+            var failed = 0
+        }
+        let counters = Counters()
 
         func run(_ name: String, _ test: @MainActor () async throws -> Void) async {
             do {
                 try await test()
                 print("PASS: \(name)")
-                passed += 1
+                counters.passed += 1
             } catch {
                 print("FAIL: \(name) -> \(error)")
-                failed += 1
+                counters.failed += 1
             }
         }
 
@@ -1328,8 +1331,104 @@ struct TeleDriveVerificationRunner {
             try assertTrue(prefs.recentlyOpenedFileKeys.isEmpty)
         }
 
-        print("\nResults: \(passed) passed, \(failed) failed")
-        if failed > 0 {
+        // ============================================================
+        // MARK: - Phase 7 QA: Performance Benchmarks & Memory Leak Checks
+        // ============================================================
+
+        await run("Phase 7 | Performance: SQLite indexing, search, and paginated queries at 100, 1,000, and 10,000 files") {
+            let db = try StorageDatabase(path: ":memory:")
+            let queryEngine = FileQueryEngine(database: db)
+
+            func benchmarkScale(_ count: Int, startID: Int64) throws -> (insertMs: Double, searchMs: Double, pageMs: Double) {
+                let batch = (0..<count).map { i -> DriveFile in
+                    let id = startID + Int64(i)
+                    let ext = (i % 3 == 0) ? "pdf" : ((i % 3 == 1) ? "png" : "mp4")
+                    let mime = (i % 3 == 0) ? "application/pdf" : ((i % 3 == 1) ? "image/png" : "video/mp4")
+                    return DriveFile(
+                        id: id, chatID: 42, telegramMessageID: id, telegramFileID: Int(id),
+                        remoteFileID: "r-\(id)", remoteUniqueID: "u-\(id)",
+                        name: "project-doc-\(id).\(ext)", size: Int64((i % 500 + 1) * 1024),
+                        mimeType: mime, modifiedAt: Foundation.Date(timeIntervalSince1970: TimeInterval(1_700_000_000 + i))
+                    )
+                }
+
+                let t0 = CFAbsoluteTimeGetCurrent()
+                try db.upsertFiles(batch)
+                let t1 = CFAbsoluteTimeGetCurrent()
+
+                let matches = try queryEngine.execute(FileSearchQuery(text: "project-doc-\(startID + 5)", sort: .dateNewest, scope: .currentDestination(chatID: 42), limit: 50, offset: 0))
+                let t2 = CFAbsoluteTimeGetCurrent()
+                try assertTrue(!matches.isEmpty)
+
+                let page = try queryEngine.execute(FileSearchQuery(sort: .sizeDescending, scope: .currentDestination(chatID: 42), limit: 50, offset: 25))
+                let t3 = CFAbsoluteTimeGetCurrent()
+                try assertEqual(page.count, 50)
+
+                return ((t1 - t0) * 1000, (t2 - t1) * 1000, (t3 - t2) * 1000)
+            }
+
+            let b100 = try benchmarkScale(100, startID: 1)
+            let b1000 = try benchmarkScale(900, startID: 101)
+            let b10000 = try benchmarkScale(9000, startID: 1001)
+            print(String(format: "  [Benchmark 100 files]    upsert: %.1f ms | search: %.2f ms | page(50): %.2f ms", b100.insertMs, b100.searchMs, b100.pageMs))
+            print(String(format: "  [Benchmark 1,000 files]  upsert: %.1f ms | search: %.2f ms | page(50): %.2f ms", b1000.insertMs, b1000.searchMs, b1000.pageMs))
+            print(String(format: "  [Benchmark 10,000 files] upsert: %.1f ms | search: %.2f ms | page(50): %.2f ms", b10000.insertMs, b10000.searchMs, b10000.pageMs))
+            try assertEqual(try db.fetchFiles(chatID: 42).count, 10_000)
+        }
+
+        await run("Phase 7 | Performance: streaming SHA-256 throughput on 25 MiB file") {
+            let tempFile = FileManager.default.temporaryDirectory.appendingPathComponent("TDPerf25M-\(UUID().uuidString).bin")
+            defer { try? FileManager.default.removeItem(at: tempFile) }
+
+            let chunk = Data(repeating: 0x5A, count: 1_048_576)
+            FileManager.default.createFile(atPath: tempFile.path, contents: nil)
+            let handle = try FileHandle(forWritingTo: tempFile)
+            for _ in 0..<25 { try handle.write(contentsOf: chunk) }
+            try handle.close()
+
+            let t0 = CFAbsoluteTimeGetCurrent()
+            let digest = try FileMetadataExtractor.computeStreamingSHA256(for: tempFile)
+            let elapsed = CFAbsoluteTimeGetCurrent() - t0
+            let mbPerSec = 25.0 / max(0.001, elapsed)
+            print(String(format: "  [Benchmark 25 MiB SHA-256] %.1f ms (%.0f MiB/s)", elapsed * 1000, mbPerSec))
+            try assertEqual(digest.count, 64)
+        }
+
+        await run("Phase 7 | Memory Leak Check: core engines and scheduler deallocate cleanly") {
+            weak var weakDB: StorageDatabase?
+            weak var weakIndex: TelegramStorageIndex?
+            weak var weakUpload: UploadEngine?
+            weak var weakDownload: DownloadEngine?
+            weak var weakScheduler: BackgroundSyncScheduler?
+
+            do {
+                let db = try StorageDatabase(path: ":memory:")
+                let transport = TestStorageTransport()
+                let index = TelegramStorageIndex(transport: transport, database: db)
+                let upload = UploadEngine(transport: transport, database: db)
+                let download = DownloadEngine(transport: transport, database: db)
+                let scheduler = BackgroundSyncScheduler(transport: transport, storageIndex: index, intervalSeconds: 60)
+
+                weakDB = db
+                weakIndex = index
+                weakUpload = upload
+                weakDownload = download
+                weakScheduler = scheduler
+
+                scheduler.start()
+                scheduler.stop()
+            }
+
+            try await Task.sleep(for: .milliseconds(30))
+            try assertTrue(weakScheduler == nil, "BackgroundSyncScheduler leaked")
+            try assertTrue(weakUpload == nil, "UploadEngine leaked")
+            try assertTrue(weakDownload == nil, "DownloadEngine leaked")
+            try assertTrue(weakIndex == nil, "TelegramStorageIndex leaked")
+            try assertTrue(weakDB == nil, "StorageDatabase leaked")
+        }
+
+        print("\nResults: \(counters.passed) passed, \(counters.failed) failed")
+        if counters.failed > 0 {
             exit(1)
         }
     }

@@ -107,7 +107,7 @@ struct SettingsView: View {
             }
 
             Section("About") {
-                LabeledContent("Version", value: "0.7.0 (Phase 6)")
+                LabeledContent("Version", value: "1.0.0-rc1")
                 LabeledContent("Engine", value: "Telegram TDLib (1.8.71)")
             }
         }

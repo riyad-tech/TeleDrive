@@ -36,6 +36,8 @@ public struct FileSearchQuery: Equatable, Sendable {
     public var modifiedBefore: Date?
     public var sort: FileSortOption
     public var scope: FileSearchScope
+    public var limit: Int?
+    public var offset: Int
 
     public init(
         text: String = "",
@@ -47,7 +49,9 @@ public struct FileSearchQuery: Equatable, Sendable {
         modifiedAfter: Date? = nil,
         modifiedBefore: Date? = nil,
         sort: FileSortOption = .dateNewest,
-        scope: FileSearchScope = .allDestinations
+        scope: FileSearchScope = .allDestinations,
+        limit: Int? = nil,
+        offset: Int = 0
     ) {
         self.text = text
         self.extensionFilter = extensionFilter
@@ -59,6 +63,8 @@ public struct FileSearchQuery: Equatable, Sendable {
         self.modifiedBefore = modifiedBefore
         self.sort = sort
         self.scope = scope
+        self.limit = limit
+        self.offset = max(0, offset)
     }
 }
 
@@ -150,7 +156,16 @@ public struct FileQueryEngine: Sendable {
             orderSQL = "ORDER BY LOWER(mime_type) ASC, LOWER(COALESCE(NULLIF(display_name, ''), name)) ASC"
         }
 
-        var results = try database.queryFiles(whereSQL: whereSQL, orderSQL: orderSQL, bindings: bindings)
+        let paginationSQL: String
+        if let limit = query.limit, limit > 0, query.extensionFilter == nil, query.typeFilter == nil {
+            paginationSQL = " LIMIT ? OFFSET ?"
+            bindings.append(.integer(Int64(limit)))
+            bindings.append(.integer(Int64(query.offset)))
+        } else {
+            paginationSQL = ""
+        }
+
+        var results = try database.queryFiles(whereSQL: whereSQL, orderSQL: orderSQL + paginationSQL, bindings: bindings)
 
         // Apply extension & semantic type category filters cleanly in Swift.
         if let ext = query.extensionFilter?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(), !ext.isEmpty {
@@ -159,6 +174,12 @@ public struct FileQueryEngine: Sendable {
         }
         if let typeFilter = query.typeFilter {
             results = results.filter { $0.fileCategory == typeFilter }
+        }
+
+        if let limit = query.limit, limit > 0, (query.extensionFilter != nil || query.typeFilter != nil) {
+            let start = min(query.offset, results.count)
+            let end = min(start + limit, results.count)
+            results = Array(results[start..<end])
         }
 
         return results
