@@ -12,13 +12,19 @@ struct DashboardView: View {
                 header
 
                 if !model.isConnected {
-                    ContentUnavailableView {
-                        Label("Connect Telegram", systemImage: "paperplane")
-                    } description: {
-                        Text("Sign in with your Telegram account to view your indexed storage overview, transfers, and recent activity.")
-                    } actions: {
+                    VStack(spacing: TeleDriveTheme.Spacing.lg) {
+                        TeleDriveWordmarkLockup(size: .prominent)
+                        Text("Personal cloud storage powered by your Telegram account.")
+                            .font(.headline)
+                            .foregroundStyle(.primary)
+                        Text("Sign in with Telegram to view your indexed files, virtual folders, transfers, and recent activity.")
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
+                            .multilineTextAlignment(.center)
+                            .frame(maxWidth: 420)
                         Button("Connect Telegram") { model.connect() }
                             .buttonStyle(.borderedProminent)
+                            .controlSize(.large)
                     }
                     .frame(maxWidth: .infinity, minHeight: 340)
                 } else {

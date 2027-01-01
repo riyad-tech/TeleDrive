@@ -97,16 +97,12 @@ struct LoginView: View {
     }
 
     private var header: some View {
-        HStack {
-            Image(systemName: "paperplane.fill")
-                .font(.title2)
-                .foregroundStyle(Color.accentColor)
-            VStack(alignment: .leading, spacing: 2) {
-                Text(authState.isReady ? "Telegram Account" : "Connect Telegram")
-                    .font(.title2.bold())
-                Text(authState.statusDescription)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+        HStack(alignment: .center) {
+            VStack(alignment: .leading, spacing: 4) {
+                TeleDriveWordmarkLockup(
+                    size: .regular,
+                    subtitle: authState.statusDescription
+                )
             }
             Spacer()
             Button { dismiss() } label: {

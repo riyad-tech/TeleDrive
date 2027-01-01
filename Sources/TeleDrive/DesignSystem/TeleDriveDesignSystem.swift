@@ -17,6 +17,14 @@ enum TeleDriveTheme {
         static let lg: CGFloat = 12
     }
 
+    enum Brand {
+        static let cyanLight = Color(red: 0.031, green: 0.569, blue: 0.698)   // #0891B2
+        static let cyanDark = Color(red: 0.133, green: 0.827, blue: 0.933)    // #22D3EE
+        static let emeraldLight = Color(red: 0.051, green: 0.580, blue: 0.533) // #0D9488
+        static let emeraldDark = Color(red: 0.204, green: 0.827, blue: 0.600)  // #34D399
+        static let charcoal = Color(red: 0.086, green: 0.102, blue: 0.129)     // #161A21
+    }
+
     enum Colors {
         static let windowBackground = Color(nsColor: .windowBackgroundColor)
         static let surface = Color(nsColor: .controlBackgroundColor)

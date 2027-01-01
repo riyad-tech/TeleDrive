@@ -5,11 +5,11 @@
     <language>en</language>
     <item>
       <title>TeleDrive 1.0.0</title>
-      <pubDate>Fri, 01 Jan 2027 10:27:56 +0000</pubDate>
+      <pubDate>Fri, 01 Jan 2027 10:43:34 +0000</pubDate>
       <sparkle:minimumSystemVersion>14.0</sparkle:minimumSystemVersion>
       <description>TeleDrive 1.0.0 Universal Binary (Apple Silicon + Intel) for macOS 14+. Includes real TDLib 1.8.71 Telegram authentication, Saved Messages &amp; private channel storage, virtual folders, Quick Look, Transfer Center, Menu Bar Extra, SQLite online backups, and Phase 6 security hardening. Note: Ad-hoc signed, not notarized.</description>
-      <teledrive:sha256>6ccfb0d7def64e13863ee73b40313eae41d1e84c493461ec55c44729149f430c</teledrive:sha256>
-      <enclosure url="https://github.com/riyad-tech/TeleDrive/releases/download/v1.0.0/TeleDrive-1.0.0.dmg" sparkle:version="101" sparkle:shortVersionString="1.0.0" length="129939391" type="application/octet-stream" />
+      <teledrive:sha256>a79a2f7c6b723f4b47e0230e9b51b028f25a5d84b6c1e2bcc96d4e092cdaad4e</teledrive:sha256>
+      <enclosure url="https://github.com/riyad-tech/TeleDrive/releases/download/v1.0.0/TeleDrive-1.0.0.dmg" sparkle:version="103" sparkle:shortVersionString="1.0.0" length="129523808" type="application/octet-stream" />
     </item>
   </channel>
 </rss>

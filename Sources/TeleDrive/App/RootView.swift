@@ -144,20 +144,10 @@ struct RootView: View {
 
     private var sidebar: some View {
         VStack(alignment: .leading, spacing: 14) {
-            HStack(spacing: 10) {
-                Image(systemName: "paperplane.fill")
-                    .font(.system(size: 19, weight: .semibold))
-                    .foregroundStyle(.white)
-                    .frame(width: 34, height: 34)
-                    .background(Color.accentColor, in: RoundedRectangle(cornerRadius: 9))
-                VStack(alignment: .leading, spacing: 1) {
-                    Text("TeleDrive").font(.headline)
-                    Text(model.storageDestination?.title ?? "Saved Messages")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                }
-            }
+            TeleDriveWordmarkLockup(
+                size: .compact,
+                subtitle: model.storageDestination?.title ?? "Saved Messages"
+            )
             .padding(.top, 6)
 
             ScrollView {

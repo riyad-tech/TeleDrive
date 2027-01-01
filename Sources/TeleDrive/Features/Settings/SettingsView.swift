@@ -108,6 +108,11 @@ struct SettingsView: View {
             }
 
             Section("About") {
+                TeleDriveWordmarkLockup(
+                    size: .regular,
+                    subtitle: "Native macOS Telegram Cloud Storage"
+                )
+                .padding(.vertical, 4)
                 LabeledContent("Version", value: "1.0.0")
                 LabeledContent("Engine", value: "Telegram TDLib (1.8.71)")
                 Button("Check for Updates…") {
