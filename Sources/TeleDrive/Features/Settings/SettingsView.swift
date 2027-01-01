@@ -21,6 +21,7 @@ struct SettingsView: View {
 
                 Toggle("Show Menu Bar Extra", isOn: $model.showMenuBarExtra)
                 Toggle("Enable macOS Notifications", isOn: $model.notificationsEnabled)
+                Toggle("Track Recently Opened Files", isOn: $model.trackRecentlyOpened)
             }
 
             Section("Telegram Account") {
@@ -96,14 +97,17 @@ struct SettingsView: View {
                     Button("Restore Backup…") {
                         pendingRestoreURL = model.selectBackupURLForRestore()
                     }
+                    Button("Clear Local Caches") {
+                        model.clearLocalCachesAndHistory()
+                    }
                 }
-                Text("Database backups include local folders, display names, and queues only. API credentials and Telegram session keys are never exported.")
+                Text("Database backups include local folders, display names, and queues only. API credentials and Telegram session keys are never exported. TeleDrive collects zero third-party telemetry.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
 
             Section("About") {
-                LabeledContent("Version", value: "0.6.0 (Phase 5)")
+                LabeledContent("Version", value: "0.7.0 (Phase 6)")
                 LabeledContent("Engine", value: "Telegram TDLib (1.8.71)")
             }
         }

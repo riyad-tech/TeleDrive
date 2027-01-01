@@ -430,11 +430,12 @@ public final class UploadEngine: ObservableObject {
             withIntermediateDirectories: true,
             attributes: [.posixPermissions: 0o700]
         )
-        let destination = taskDir.appendingPathComponent(fileName)
+        let destination = try FileSecurityGuard.safeChildURL(in: taskDir, untrustedFileName: fileName)
         if FileManager.default.fileExists(atPath: destination.path) {
             try FileManager.default.removeItem(at: destination)
         }
         try FileManager.default.copyItem(at: sourceURL, to: destination)
+        FileSecurityGuard.enforceOwnerOnlyPermissions(at: destination, isDirectory: false)
         return destination
     }
 

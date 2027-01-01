@@ -29,6 +29,9 @@ public enum TeleDriveError: LocalizedError, Equatable, Sendable {
     case insufficientDiskSpace(required: Int64, available: Int64)
     case databaseCorrupted(String)
     case incompatibleBackupVersion(backupVersion: Int, supportedVersion: Int)
+    case unsafeFilePath(String)
+    case symlinkNotAllowed(String)
+    case unauthorizedDestination(Int64)
     case databaseError(String)
     case tdlibError(code: Int, message: String)
     case storageDirectoryFailed(String)
@@ -95,6 +98,12 @@ public enum TeleDriveError: LocalizedError, Equatable, Sendable {
             return "Local database integrity check failed: \(details)"
         case .incompatibleBackupVersion(let backupVersion, let supportedVersion):
             return "Backup schema version v\(backupVersion) is newer than this version of TeleDrive (v\(supportedVersion))."
+        case .unsafeFilePath(let path):
+            return "Blocked unsafe file path: \(path)"
+        case .symlinkNotAllowed(let name):
+            return "Symbolic links are not allowed for security reasons: \(name)"
+        case .unauthorizedDestination(let chatID):
+            return "Blocked operation on unregistered Telegram destination (\(chatID))."
         case .databaseError(let message):
             return "Local database error: \(message)"
         case .tdlibError(let code, let message):
@@ -159,6 +168,7 @@ public enum TeleDriveError: LocalizedError, Equatable, Sendable {
         if code == 406 {
             return "Telegram declined the request. Please try again later."
         }
-        return message.isEmpty ? "Telegram error (\(code))." : message
+        let redacted = LogSanitizer.redact(message)
+        return redacted.isEmpty ? "Telegram error (\(code))." : redacted
     }
 }

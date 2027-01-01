@@ -89,7 +89,9 @@ public final class SQLiteDatabase: @unchecked Sendable {
     public init(path: String) throws {
         self.path = path
         if path != ":memory:" {
-            let parent = URL(fileURLWithPath: path).deletingLastPathComponent()
+            let dbURL = URL(fileURLWithPath: path)
+            try FileSecurityGuard.assertNotSymbolicLink(at: dbURL)
+            let parent = dbURL.deletingLastPathComponent()
             try FileManager.default.createDirectory(
                 at: parent,
                 withIntermediateDirectories: true,
@@ -110,9 +112,21 @@ public final class SQLiteDatabase: @unchecked Sendable {
         try execute("PRAGMA foreign_keys = ON;")
         if path != ":memory:" {
             try execute("PRAGMA journal_mode = WAL;")
+            enforceDatabaseFilePermissions()
         }
         try execute("PRAGMA synchronous = NORMAL;")
         try execute("PRAGMA busy_timeout = 5000;")
+    }
+
+    public func enforceDatabaseFilePermissions() {
+        guard path != ":memory:" else { return }
+        FileSecurityGuard.enforceOwnerOnlyPermissions(at: URL(fileURLWithPath: path), isDirectory: false)
+        for suffix in ["-wal", "-shm"] {
+            let sidecar = URL(fileURLWithPath: path + suffix)
+            if FileManager.default.fileExists(atPath: sidecar.path) {
+                FileSecurityGuard.enforceOwnerOnlyPermissions(at: sidecar, isDirectory: false)
+            }
+        }
     }
 
     deinit {
@@ -225,8 +239,10 @@ public final class SQLiteDatabase: @unchecked Sendable {
         let mode = truncate ? "TRUNCATE" : "PASSIVE"
         let rows = try queryUnlocked("PRAGMA wal_checkpoint(\(mode));")
         guard let row = rows.first else {
+            enforceDatabaseFilePermissions()
             return WALCheckpointResult(busy: 0, logFrames: 0, checkpointedFrames: 0)
         }
+        enforceDatabaseFilePermissions()
         return WALCheckpointResult(
             busy: row.int("busy") ?? 0,
             logFrames: row.int("log") ?? 0,

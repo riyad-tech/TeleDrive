@@ -93,7 +93,10 @@ public enum TransferErrorClassifier {
              .previewFileTooLarge,
              .insufficientDiskSpace,
              .databaseCorrupted,
-             .incompatibleBackupVersion:
+             .incompatibleBackupVersion,
+             .unsafeFilePath,
+             .symlinkNotAllowed,
+             .unauthorizedDestination:
             return .permanent
         }
     }

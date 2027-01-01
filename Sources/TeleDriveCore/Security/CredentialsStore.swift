@@ -2,9 +2,17 @@ import Foundation
 import Security
 
 /// Validated Telegram API application credentials from https://my.telegram.org.
-public struct TelegramAPICredentials: Equatable, Sendable {
+public struct TelegramAPICredentials: Equatable, Sendable, CustomStringConvertible, CustomDebugStringConvertible {
     public let apiID: Int
     public let apiHash: String
+
+    public var description: String {
+        "TelegramAPICredentials(apiID: \(apiID), apiHash: [REDACTED])"
+    }
+
+    public var debugDescription: String {
+        description
+    }
 
     public init(apiID: Int, apiHash: String) throws {
         let trimmedHash = apiHash.trimmingCharacters(in: .whitespacesAndNewlines)

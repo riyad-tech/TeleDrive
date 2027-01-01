@@ -260,6 +260,7 @@ public enum FileMetadataExtractor {
             throw TeleDriveError.invalidFileURL(url.absoluteString)
         }
         let standardized = url.standardizedFileURL
+        try FileSecurityGuard.assertNotSymbolicLink(at: standardized)
         var isDirectory: ObjCBool = false
         guard FileManager.default.fileExists(atPath: standardized.path, isDirectory: &isDirectory) else {
             throw TeleDriveError.fileNotFound(standardized.lastPathComponent)
@@ -362,11 +363,7 @@ public enum FileMetadataExtractor {
 
     /// Produces a collision-safe destination URL in a target directory (e.g. `report (2).pdf`).
     public static func uniqueDestinationURL(in directory: URL, preferredFileName: String) -> URL {
-        let sanitized = preferredFileName
-            .replacingOccurrences(of: "/", with: "_")
-            .replacingOccurrences(of: ":", with: "_")
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-        let safeName = sanitized.isEmpty ? "TeleDrive-File" : sanitized
+        let safeName = FileSecurityGuard.sanitizeFilename(preferredFileName)
         let initial = directory.appendingPathComponent(safeName)
         if !FileManager.default.fileExists(atPath: initial.path) {
             return initial

@@ -55,6 +55,7 @@ public final class DownloadEngine: ObservableObject {
         guard file.telegramFileID > 0 else {
             throw TeleDriveError.remoteFileUnavailable(file.name)
         }
+        try FileSecurityGuard.validateDownloadDestination(destinationURL)
 
         let record = DownloadTaskRecord(
             chatID: file.chatID,
@@ -215,6 +216,8 @@ public final class DownloadEngine: ObservableObject {
         let tempPartURL = parentDir.appendingPathComponent(".\(destinationURL.lastPathComponent).\(task.id.uuidString).part")
 
         do {
+            try FileSecurityGuard.validateDownloadDestination(destinationURL)
+            try FileSecurityGuard.assertNotSymbolicLink(at: sourceURL)
             try FileManager.default.createDirectory(at: parentDir, withIntermediateDirectories: true)
             if task.fileSize > 0 {
                 try DiskSpaceValidator.validateSpace(requiredBytes: task.fileSize, at: parentDir)
@@ -223,6 +226,7 @@ public final class DownloadEngine: ObservableObject {
                 try FileManager.default.removeItem(at: tempPartURL)
             }
             try FileManager.default.copyItem(at: sourceURL, to: tempPartURL)
+            FileSecurityGuard.enforceOwnerOnlyPermissions(at: tempPartURL, isDirectory: false)
 
             // Verify file size integrity when expected size is known.
             let copiedValues = try tempPartURL.resourceValues(forKeys: [.fileSizeKey])

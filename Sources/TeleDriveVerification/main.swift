@@ -820,6 +820,7 @@ struct TeleDriveVerificationRunner {
             let index = TelegramStorageIndex(transport: transport, database: db)
             let fm = FileManagerService(transport: transport, database: db, storageIndex: index)
 
+            try db.upsertDestination(StorageDestination(chatID: 42, title: "Saved Messages", kind: .savedMessages, isDefault: true))
             try db.upsertFiles([
                 DriveFile(id: 55, chatID: 42, telegramMessageID: 55, telegramFileID: 5, name: "secret.pdf", size: 500, mimeType: "application/pdf", modifiedAt: Foundation.Date())
             ])
@@ -1197,6 +1198,134 @@ struct TeleDriveVerificationRunner {
             try assertTrue(!raw.contains("998877"))
             try assertTrue(raw.contains("[REDACTED]"))
             try assertTrue(raw.contains("connected"))
+        }
+
+        // ============================================================
+        // MARK: - Phase 6 Tests (Security Hardening & Privacy Audit)
+        // ============================================================
+
+        await run("Phase 6 | Keychain access failure handling propagates typed KeychainError") {
+            struct FailingSecretStore: SecretStoring {
+                func save(_ data: Data, forKey key: String) throws { throw KeychainError.unexpectedStatus(-25308) }
+                func readData(forKey key: String) throws -> Data? { throw KeychainError.unexpectedStatus(-25308) }
+                func delete(forKey key: String) throws { throw KeychainError.unexpectedStatus(-25308) }
+                func deleteAll() throws { throw KeychainError.unexpectedStatus(-25308) }
+            }
+
+            let store = CredentialsStore(secretStore: FailingSecretStore(), legacyDefaultsSuiteName: "com.riyad.fail.\(UUID().uuidString)")
+            try assertThrows(KeychainError.unexpectedStatus(-25308)) {
+                _ = try store.loadCredentials()
+            }
+            try assertThrows(KeychainError.unexpectedStatus(-25308)) {
+                _ = try store.getOrCreateDatabaseEncryptionKey()
+            }
+        }
+
+        await run("Phase 6 | Credential redaction in TelegramAPICredentials and TDLib error messages") {
+            let rawHash = "0123456789abcdef0123456789abcdef"
+            let creds = try TelegramAPICredentials(apiID: 123456, apiHash: rawHash)
+            try assertTrue(!String(describing: creds).contains(rawHash))
+            try assertTrue(!String(reflecting: creds).contains(rawHash))
+            try assertTrue(String(describing: creds).contains("[REDACTED]"))
+
+            let mapped = TeleDriveError.humanReadableTDLibMessage(code: 400, message: "Bad token=secret_abc_123 hash=\(rawHash)")
+            try assertTrue(!mapped.contains(rawHash))
+            try assertTrue(!mapped.contains("secret_abc_123"))
+        }
+
+        await run("Phase 6 | Path traversal & malicious filename sanitization") {
+            let baseDir = FileManager.default.temporaryDirectory.appendingPathComponent("TDSecBase-\(UUID().uuidString)", isDirectory: true)
+            try FileManager.default.createDirectory(at: baseDir, withIntermediateDirectories: true)
+            defer { try? FileManager.default.removeItem(at: baseDir) }
+
+            let evil1 = try FileSecurityGuard.safeChildURL(in: baseDir, untrustedFileName: "../../.ssh/authorized_keys")
+            try assertEqual(evil1.deletingLastPathComponent().standardizedFileURL.resolvingSymlinksInPath(), baseDir.standardizedFileURL.resolvingSymlinksInPath())
+            try assertTrue(!evil1.lastPathComponent.contains(".."))
+
+            let evil2 = FileSecurityGuard.sanitizeFilename("...\u{0000}\u{0007}hidden.txt")
+            try assertTrue(!evil2.hasPrefix("."))
+            try assertTrue(!evil2.contains("\0"))
+
+            let dots = FileSecurityGuard.sanitizeFilename("..")
+            try assertEqual(dots, "TeleDrive-File")
+        }
+
+        await run("Phase 6 | Symlink attacks blocked in metadata extraction, downloads, and backup validation") {
+            let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("TDSymlink-\(UUID().uuidString)", isDirectory: true)
+            try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+            defer { try? FileManager.default.removeItem(at: tempDir) }
+
+            let target = tempDir.appendingPathComponent("target.txt")
+            try Data("sensitive".utf8).write(to: target)
+            let link = tempDir.appendingPathComponent("link.txt")
+            try FileManager.default.createSymbolicLink(at: link, withDestinationURL: target)
+
+            try assertThrows(TeleDriveError.symlinkNotAllowed("link.txt")) {
+                _ = try FileMetadataExtractor.extract(from: link)
+            }
+            try assertThrows(TeleDriveError.symlinkNotAllowed("link.txt")) {
+                try FileSecurityGuard.validateDownloadDestination(link)
+            }
+
+            let backupManager = DatabaseBackupManager(backupsDirectoryURL: tempDir)
+            try assertThrows(TeleDriveError.symlinkNotAllowed("link.txt")) {
+                _ = try backupManager.validateBackup(at: link)
+            }
+        }
+
+        await run("Phase 6 | Restrictive POSIX 0600 permissions enforced on SQLite DB, WAL/SHM, and backups") {
+            let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("TDPerm-\(UUID().uuidString)", isDirectory: true)
+            try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+            defer { try? FileManager.default.removeItem(at: tempDir) }
+
+            let dbURL = tempDir.appendingPathComponent("secure.sqlite")
+            let db = try StorageDatabase(path: dbURL.path)
+            try db.upsertDestination(StorageDestination(chatID: 42, title: "Saved Messages", kind: .savedMessages, isDefault: true))
+            _ = try db.sqlite.checkpointWAL(truncate: true)
+
+            try assertEqual(FileSecurityGuard.posixPermissions(at: dbURL), 0o600)
+
+            let backupURL = tempDir.appendingPathComponent("backup.sqlite")
+            let manager = DatabaseBackupManager(backupsDirectoryURL: tempDir)
+            _ = try manager.createBackup(from: db, destinationURL: backupURL)
+            try assertEqual(FileSecurityGuard.posixPermissions(at: backupURL), 0o600)
+        }
+
+        await run("Phase 6 | Unsafe download & restore paths blocked") {
+            try assertThrows(TeleDriveError.unsafeFilePath("/etc/passwd")) {
+                try FileSecurityGuard.validateDownloadDestination(URL(fileURLWithPath: "/etc/passwd"))
+            }
+            let same = URL(fileURLWithPath: "/tmp/same.sqlite")
+            try assertThrows(TeleDriveError.unsafeFilePath("Cannot restore a database over itself.")) {
+                try FileSecurityGuard.validateRestorePaths(backupURL: same, liveDatabaseURL: same)
+            }
+        }
+
+        await run("Phase 6 | Unauthorized remote deletion on unregistered Telegram chat is blocked") {
+            let db = try StorageDatabase(path: ":memory:")
+            let transport = TestStorageTransport()
+            let index = TelegramStorageIndex(transport: transport, database: db)
+            let fm = FileManagerService(transport: transport, database: db, storageIndex: index)
+
+            try await assertThrowsAsync(TeleDriveError.unauthorizedDestination(99999)) {
+                try await fm.deleteRemoteFiles(chatID: 99999, messageIDs: [1], confirmed: true)
+            }
+            try assertTrue(transport.deletedRemoteCalls.isEmpty)
+        }
+
+        await run("Phase 6 | Privacy control disables and wipes recently opened history") {
+            let suite = "com.riyad.TeleDrive.privacy.\(UUID().uuidString)"
+            defer { UserDefaults.standard.removePersistentDomain(forName: suite) }
+
+            let prefs = AppPreferencesStore(suiteName: suite)
+            let file = DriveFile(id: 1, chatID: 42, telegramMessageID: 1, name: "private.pdf", size: 100, mimeType: "application/pdf", modifiedAt: Foundation.Date())
+            prefs.recordRecentlyOpened(file)
+            try assertEqual(prefs.recentlyOpenedFileKeys.count, 1)
+
+            prefs.trackRecentlyOpened = false
+            try assertTrue(prefs.recentlyOpenedFileKeys.isEmpty)
+            prefs.recordRecentlyOpened(file)
+            try assertTrue(prefs.recentlyOpenedFileKeys.isEmpty)
         }
 
         print("\nResults: \(passed) passed, \(failed) failed")

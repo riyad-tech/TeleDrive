@@ -19,6 +19,7 @@ public final class AppPreferencesStore: Sendable {
         public static let recentlyOpened = "teleDrive.recentlyOpened"
         public static let notificationsEnabled = "teleDrive.notificationsEnabled"
         public static let showMenuBarExtra = "teleDrive.showMenuBarExtra"
+        public static let trackRecentlyOpened = "teleDrive.trackRecentlyOpened"
     }
 
     private let suiteName: String?
@@ -81,6 +82,19 @@ public final class AppPreferencesStore: Sendable {
         set { defaults.set(newValue, forKey: Keys.showMenuBarExtra) }
     }
 
+    public var trackRecentlyOpened: Bool {
+        get {
+            if defaults.object(forKey: Keys.trackRecentlyOpened) == nil { return true }
+            return defaults.bool(forKey: Keys.trackRecentlyOpened)
+        }
+        set {
+            defaults.set(newValue, forKey: Keys.trackRecentlyOpened)
+            if !newValue {
+                defaults.removeObject(forKey: Keys.recentlyOpened)
+            }
+        }
+    }
+
     public var favoriteFileKeys: Set<String> {
         get { Set(defaults.stringArray(forKey: Keys.favorites) ?? []) }
         set { defaults.set(Array(newValue).sorted(), forKey: Keys.favorites) }
@@ -139,6 +153,7 @@ public final class AppPreferencesStore: Sendable {
     }
 
     public func recordRecentlyOpened(_ file: DriveFile) {
+        guard trackRecentlyOpened else { return }
         let key = Self.fileKey(for: file)
         var list = recentlyOpenedFileKeys.filter { $0 != key }
         list.insert(key, at: 0)

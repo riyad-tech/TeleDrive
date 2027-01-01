@@ -98,6 +98,7 @@ public final class PreviewCacheManager: ObservableObject {
         }
 
         try ensureCacheDirectory()
+        try FileSecurityGuard.assertNotSymbolicLink(at: URL(fileURLWithPath: completed.localPath))
         let dest = cacheURL(for: file)
         let destDir = dest.deletingLastPathComponent()
         try FileManager.default.createDirectory(
@@ -109,6 +110,7 @@ public final class PreviewCacheManager: ObservableObject {
             try FileManager.default.removeItem(at: dest)
         }
         try FileManager.default.copyItem(at: URL(fileURLWithPath: completed.localPath), to: dest)
+        FileSecurityGuard.enforceOwnerOnlyPermissions(at: dest, isDirectory: false)
         enforceCacheSizeLimit()
         return dest
     }
@@ -139,10 +141,10 @@ public final class PreviewCacheManager: ObservableObject {
     }
 
     private func cacheURL(for file: DriveFile) -> URL {
-        let sanitized = file.effectiveName
-            .replacingOccurrences(of: "/", with: "_")
-            .replacingOccurrences(of: ":", with: "_")
-        let safeName = sanitized.isEmpty ? "preview-\(file.telegramMessageID)" : sanitized
+        let safeName = FileSecurityGuard.sanitizeFilename(
+            file.effectiveName,
+            fallback: "preview-\(file.telegramMessageID)"
+        )
         return cacheDirectoryURL
             .appendingPathComponent("\(file.chatID)_\(file.telegramMessageID)", isDirectory: true)
             .appendingPathComponent(safeName)

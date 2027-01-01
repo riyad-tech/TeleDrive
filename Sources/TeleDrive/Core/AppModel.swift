@@ -90,6 +90,14 @@ public final class AppModel: ObservableObject {
     @Published public var showMenuBarExtra: Bool = true {
         didSet { preferences.showMenuBarExtra = showMenuBarExtra }
     }
+    @Published public var trackRecentlyOpened: Bool = true {
+        didSet {
+            preferences.trackRecentlyOpened = trackRecentlyOpened
+            if !trackRecentlyOpened {
+                recentlyOpenedKeys = []
+            }
+        }
+    }
 
     public let telegram: any TelegramServicing
     public let database: StorageDatabase
@@ -159,6 +167,7 @@ public final class AppModel: ObservableObject {
         self.sortOption = FileSortOption(rawValue: preferences.sortOptionRaw) ?? .dateNewest
         self.notificationsEnabled = preferences.notificationsEnabled
         self.showMenuBarExtra = preferences.showMenuBarExtra
+        self.trackRecentlyOpened = preferences.trackRecentlyOpened
         self.favoriteFileKeys = preferences.favoriteFileKeys
         self.pinnedFolderIDs = preferences.pinnedFolderIDs
         self.recentlyOpenedKeys = preferences.recentlyOpenedFileKeys
@@ -772,6 +781,18 @@ public final class AppModel: ObservableObject {
 
     public func handleSystemWake() {
         backgroundSyncScheduler.handleSystemWake()
+    }
+
+    public func clearLocalCachesAndHistory() {
+        previewCache.clearCache()
+        preferences.recentlyOpenedFileKeys = []
+        recentlyOpenedKeys = []
+        let logDir = StructuredLogger.shared.currentLogDirectoryURL()
+        if FileManager.default.fileExists(atPath: logDir.path) {
+            try? FileManager.default.removeItem(at: logDir)
+        }
+        diskUsageReport = maintenanceService.measureDiskUsage()
+        statusMessage = "Cleared preview cache, recently opened history, and diagnostic logs."
     }
 
     public func runStorageMaintenance() {

@@ -101,6 +101,7 @@ public final class DatabaseBackupManager: Sendable {
         guard FileManager.default.fileExists(atPath: url.path) else {
             throw TeleDriveError.fileNotFound(url.lastPathComponent)
         }
+        try FileSecurityGuard.assertNotSymbolicLink(at: url)
 
         let inspected = try SQLiteDatabase(path: url.path)
         let health = try inspected.checkHealth()
@@ -145,6 +146,7 @@ public final class DatabaseBackupManager: Sendable {
             throw TeleDriveError.deletionConfirmationRequired
         }
 
+        try FileSecurityGuard.validateRestorePaths(backupURL: backupURL, liveDatabaseURL: liveDatabaseURL)
         _ = try validateBackup(at: backupURL)
 
         var safetySnapshotURL: URL?
@@ -153,6 +155,7 @@ public final class DatabaseBackupManager: Sendable {
             let snapshot = liveDatabaseURL.deletingPathExtension()
                 .appendingPathExtension("pre-restore-\(stamp).sqlite")
             try? FileManager.default.copyItem(at: liveDatabaseURL, to: snapshot)
+            FileSecurityGuard.enforceOwnerOnlyPermissions(at: snapshot, isDirectory: false)
             safetySnapshotURL = snapshot
         }
 

@@ -59,12 +59,18 @@ public final class FileManagerService {
         storageIndex.loadCachedState()
     }
 
-    /// Permanently deletes files from Telegram and local SQLite. Requires explicit `confirmed == true`.
+    /// Permanently deletes files from Telegram and local SQLite. Requires explicit `confirmed == true`
+    /// and verifies `chatID` is a registered TeleDrive storage destination.
     public func deleteRemoteFiles(chatID: Int64, messageIDs: [Int64], confirmed: Bool) async throws {
         guard confirmed else {
             throw TeleDriveError.deletionConfirmationRequired
         }
         guard !messageIDs.isEmpty else { return }
+
+        let registeredDestinations = try database.fetchAllDestinations()
+        guard registeredDestinations.contains(where: { $0.chatID == chatID }) else {
+            throw TeleDriveError.unauthorizedDestination(chatID)
+        }
 
         try await transport.deleteRemoteMessages(chatID: chatID, messageIDs: messageIDs)
         try database.deleteFiles(chatID: chatID, messageIDs: messageIDs)
