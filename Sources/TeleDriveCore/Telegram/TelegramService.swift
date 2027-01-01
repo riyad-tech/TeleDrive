@@ -551,6 +551,76 @@ public final class TelegramService: ObservableObject, TelegramServicing, Telegra
         }
     }
 
+    public func listPrivateChannels() async throws -> [StorageDestination] {
+        guard isReady, let box = clientBox else { throw TeleDriveError.notConnected }
+        do {
+            let chats = try await box.raw.getChats(chatList: .chatListMain, limit: 100)
+            var channels: [StorageDestination] = []
+            for chatID in chats.chatIds {
+                guard let chat = try? await box.raw.getChat(chatId: chatID) else { continue }
+                if case .chatTypeSupergroup(let sgRef) = chat.type, sgRef.isChannel {
+                    guard let supergroup = try? await box.raw.getSupergroup(supergroupId: sgRef.supergroupId) else {
+                        continue
+                    }
+                    // Only allow private channels (no public username) to protect user privacy.
+                    let hasPublicUsername = !(supergroup.usernames?.activeUsernames.isEmpty ?? true)
+                    if supergroup.isChannel && !hasPublicUsername {
+                        channels.append(
+                            StorageDestination(
+                                chatID: chat.id,
+                                title: chat.title,
+                                kind: .privateChannel,
+                                isDefault: false
+                            )
+                        )
+                    }
+                }
+            }
+            return channels
+        } catch {
+            throw TeleDriveError.from(error)
+        }
+    }
+
+    public func createPrivateStorageChannel(title: String, description: String) async throws -> StorageDestination {
+        guard isReady, let box = clientBox else { throw TeleDriveError.notConnected }
+        let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { throw TeleDriveError.invalidFolderName }
+        do {
+            let chat = try await box.raw.createNewSupergroupChat(
+                description: description,
+                forImport: false,
+                isChannel: true,
+                isForum: false,
+                location: nil,
+                messageAutoDeleteTime: 0,
+                title: trimmed
+            )
+            return StorageDestination(
+                chatID: chat.id,
+                title: chat.title,
+                kind: .privateChannel,
+                isDefault: false
+            )
+        } catch {
+            throw TeleDriveError.from(error)
+        }
+    }
+
+    public func deleteRemoteMessages(chatID: Int64, messageIDs: [Int64]) async throws {
+        guard isReady, let box = clientBox else { throw TeleDriveError.notConnected }
+        guard !messageIDs.isEmpty else { return }
+        do {
+            _ = try await box.raw.deleteMessages(
+                chatId: chatID,
+                messageIds: messageIDs,
+                revoke: true
+            )
+        } catch {
+            throw TeleDriveError.from(error)
+        }
+    }
+
     public func cancelMessageSend(chatID: Int64, temporaryMessageID: Int64) async throws {
         guard let box = clientBox else { throw TeleDriveError.notConnected }
         do {

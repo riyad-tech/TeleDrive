@@ -27,11 +27,27 @@ final class TestStorageTransport: TelegramStorageTransport {
     var nextFileID: Int = 500
     var cancelledTempMessageIDs: [Int64] = []
     var cancelledDownloadFileIDs: [Int] = []
+    var deletedRemoteCalls: [(chatID: Int64, messageIDs: [Int64])] = []
+    var privateChannels: [StorageDestination] = []
     var sendDocumentError: Swift.Error?
     var downloadSnapshotProvider: ((Int) -> TelegramFileSnapshot)?
 
     func resolveSavedMessagesChat() async throws -> StorageDestination {
         StorageDestination(chatID: savedMessagesChatID, title: "Saved Messages", kind: .savedMessages, isDefault: true)
+    }
+
+    func listPrivateChannels() async throws -> [StorageDestination] {
+        privateChannels
+    }
+
+    func createPrivateStorageChannel(title: String, description: String) async throws -> StorageDestination {
+        let created = StorageDestination(chatID: Int64(-100_000 - privateChannels.count), title: title, kind: .privateChannel, isDefault: false)
+        privateChannels.append(created)
+        return created
+    }
+
+    func deleteRemoteMessages(chatID: Int64, messageIDs: [Int64]) async throws {
+        deletedRemoteCalls.append((chatID, messageIDs))
     }
 
     func getChatHistory(chatID: Int64, fromMessageID: Int64, limit: Int) async throws -> (messages: [TelegramStorageMessage], oldestRawMessageID: Int64?, rawCount: Int) {
@@ -86,7 +102,7 @@ struct StorageEngineTests {
     @Test("SQLite migrations apply cleanly and persist files with duplicate detection")
     func sqliteMigrationsAndDuplicates() throws {
         let db = try StorageDatabase(path: ":memory:")
-        #expect(try db.schemaVersion() == 1)
+        #expect(try db.schemaVersion() == 2)
 
         let f1 = DriveFile(id: 10, chatID: 42, telegramMessageID: 10, telegramFileID: 1, remoteFileID: "r1", remoteUniqueID: "uniq-a", name: "report.pdf", size: 2048, mimeType: "application/pdf", modifiedAt: Date())
         let f2 = DriveFile(id: 11, chatID: 42, telegramMessageID: 11, telegramFileID: 2, remoteFileID: "r2", remoteUniqueID: "uniq-a", name: "report-copy.pdf", size: 2048, mimeType: "application/pdf", modifiedAt: Date())

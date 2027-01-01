@@ -60,15 +60,20 @@ struct SettingsView: View {
             }
 
             Section("Storage") {
-                LabeledContent("Storage location", value: model.storageDestination?.title ?? "Telegram Saved Messages")
+                LabeledContent("Active destination", value: model.storageDestination?.title ?? "Telegram Saved Messages")
+                LabeledContent("Configured destinations", value: "\(max(1, model.destinations.count))")
                 LabeledContent("Indexed files", value: "\(model.files.count) (\(model.formattedTotalStoredSize))")
-                Text("File metadata and transfer queues are stored locally in SQLite. Telegram remains the remote file store.")
+                Button("Clear Quick Look Preview Cache") {
+                    model.previewCache.clearCache()
+                    model.statusMessage = "Cleared Quick Look preview cache."
+                }
+                Text("Virtual folders, local display names, and transfer queues are stored locally in SQLite. Telegram remains the remote file store.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
 
             Section("About") {
-                LabeledContent("Version", value: "0.3.0 (Phase 2)")
+                LabeledContent("Version", value: "0.4.0 (Phase 3)")
                 LabeledContent("Engine", value: "Telegram TDLib (1.8.71)")
             }
         }

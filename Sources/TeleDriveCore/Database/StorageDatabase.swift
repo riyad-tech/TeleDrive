@@ -115,6 +115,30 @@ public final class StorageDatabase: Sendable {
                 """,
                 "CREATE INDEX IF NOT EXISTS idx_operation_history_ts ON operation_history(timestamp DESC);"
             ]
+        ),
+        SQLiteMigration(
+            version: 2,
+            name: "virtual_folders_and_file_metadata",
+            statements: [
+                """
+                CREATE TABLE IF NOT EXISTS folders (
+                    id TEXT PRIMARY KEY,
+                    chat_id INTEGER NOT NULL,
+                    parent_id TEXT,
+                    name TEXT NOT NULL,
+                    created_at REAL NOT NULL,
+                    updated_at REAL NOT NULL
+                );
+                """,
+                "CREATE INDEX IF NOT EXISTS idx_folders_chat_parent ON folders(chat_id, parent_id);",
+                "CREATE INDEX IF NOT EXISTS idx_folders_chat_name ON folders(chat_id, name);",
+                "ALTER TABLE files ADD COLUMN display_name TEXT;",
+                "ALTER TABLE files ADD COLUMN folder_id TEXT;",
+                "CREATE INDEX IF NOT EXISTS idx_files_chat_folder ON files(chat_id, folder_id);",
+                "CREATE INDEX IF NOT EXISTS idx_files_chat_size ON files(chat_id, size);",
+                "CREATE INDEX IF NOT EXISTS idx_files_chat_mime ON files(chat_id, mime_type);",
+                "CREATE INDEX IF NOT EXISTS idx_files_display_name ON files(display_name);"
+            ]
         )
     ]
 
@@ -162,6 +186,27 @@ public final class StorageDatabase: Sendable {
         return rows.compactMap(Self.decodeDestination)
     }
 
+    public func setDefaultDestination(chatID: Int64) throws {
+        try sqlite.inTransaction {
+            try sqlite.executeUnlocked("UPDATE storage_destinations SET is_default = 0;")
+            try sqlite.executeUnlocked(
+                "UPDATE storage_destinations SET is_default = 1, updated_at = ? WHERE chat_id = ?;",
+                bindings: [.real(Date().timeIntervalSince1970), .integer(chatID)]
+            )
+        }
+    }
+
+    /// Safely removes a storage destination and its local cached metadata/checkpoints.
+    /// Never deletes remote Telegram messages.
+    public func removeDestination(chatID: Int64) throws {
+        try sqlite.inTransaction {
+            try sqlite.executeUnlocked("DELETE FROM files WHERE chat_id = ?;", bindings: [.integer(chatID)])
+            try sqlite.executeUnlocked("DELETE FROM folders WHERE chat_id = ?;", bindings: [.integer(chatID)])
+            try sqlite.executeUnlocked("DELETE FROM sync_checkpoints WHERE chat_id = ?;", bindings: [.integer(chatID)])
+            try sqlite.executeUnlocked("DELETE FROM storage_destinations WHERE chat_id = ?;", bindings: [.integer(chatID)])
+        }
+    }
+
     // MARK: - Files
 
     public func upsertFiles(_ files: [DriveFile]) throws {
@@ -172,14 +217,16 @@ public final class StorageDatabase: Sendable {
                     """
                     INSERT INTO files (
                         chat_id, telegram_message_id, telegram_file_id, remote_file_id,
-                        remote_unique_id, name, size, mime_type, modified_at,
+                        remote_unique_id, name, display_name, folder_id, size, mime_type, modified_at,
                         local_path, sha256, is_duplicate
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     ON CONFLICT(chat_id, telegram_message_id) DO UPDATE SET
                         telegram_file_id = excluded.telegram_file_id,
                         remote_file_id = excluded.remote_file_id,
                         remote_unique_id = excluded.remote_unique_id,
                         name = excluded.name,
+                        display_name = COALESCE(excluded.display_name, files.display_name),
+                        folder_id = COALESCE(excluded.folder_id, files.folder_id),
                         size = excluded.size,
                         mime_type = excluded.mime_type,
                         modified_at = excluded.modified_at,
@@ -194,6 +241,8 @@ public final class StorageDatabase: Sendable {
                         .text(file.remoteFileID),
                         .text(file.remoteUniqueID),
                         .text(file.name),
+                        file.displayName.map { .text($0) } ?? .null,
+                        file.folderID.map { .text($0.uuidString) } ?? .null,
                         .integer(file.size),
                         .text(file.mimeType),
                         .real(file.modifiedAt.timeIntervalSince1970),
@@ -222,15 +271,38 @@ public final class StorageDatabase: Sendable {
 
     public func replaceAllFiles(for chatID: Int64, with files: [DriveFile]) throws {
         try sqlite.inTransaction {
+            // Preserve local display names, folder assignments, and SHA-256 checksums across full Telegram syncs.
+            let existingRows = try sqlite.queryUnlocked(
+                "SELECT telegram_message_id, display_name, folder_id, sha256, local_path FROM files WHERE chat_id = ?;",
+                bindings: [.integer(chatID)]
+            )
+            var preserved: [Int64: (displayName: String?, folderID: String?, sha256: String?, localPath: String?)] = [:]
+            for row in existingRows {
+                if let msgID = row.int64("telegram_message_id") {
+                    preserved[msgID] = (
+                        row.string("display_name"),
+                        row.string("folder_id"),
+                        row.string("sha256"),
+                        row.string("local_path")
+                    )
+                }
+            }
+
             try sqlite.executeUnlocked("DELETE FROM files WHERE chat_id = ?;", bindings: [.integer(chatID)])
             for file in files {
+                let prev = preserved[file.telegramMessageID]
+                let displayName = file.displayName ?? prev?.displayName
+                let folderID = file.folderID?.uuidString ?? prev?.folderID
+                let sha256 = file.sha256 ?? prev?.sha256
+                let localPath = file.localURL?.path ?? prev?.localPath
+
                 try sqlite.executeUnlocked(
                     """
                     INSERT INTO files (
                         chat_id, telegram_message_id, telegram_file_id, remote_file_id,
-                        remote_unique_id, name, size, mime_type, modified_at,
+                        remote_unique_id, name, display_name, folder_id, size, mime_type, modified_at,
                         local_path, sha256, is_duplicate
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
                     """,
                     bindings: [
                         .integer(file.chatID),
@@ -239,17 +311,232 @@ public final class StorageDatabase: Sendable {
                         .text(file.remoteFileID),
                         .text(file.remoteUniqueID),
                         .text(file.name),
+                        displayName.map { .text($0) } ?? .null,
+                        folderID.map { .text($0) } ?? .null,
                         .integer(file.size),
                         .text(file.mimeType),
                         .real(file.modifiedAt.timeIntervalSince1970),
-                        file.localURL.map { .text($0.path) } ?? .null,
-                        file.sha256.map { .text($0) } ?? .null,
+                        localPath.map { .text($0) } ?? .null,
+                        sha256.map { .text($0) } ?? .null,
                         .integer(0)
                     ]
                 )
             }
             try recomputeDuplicateFlagsUnlocked()
+            try recoverOrphanedMetadataUnlocked(chatID: chatID)
         }
+    }
+
+    public func queryFiles(whereSQL: String, orderSQL: String, bindings: [SQLiteValue]) throws -> [DriveFile] {
+        let sql = "SELECT * FROM files \(whereSQL) \(orderSQL);"
+        let rows = try sqlite.query(sql, bindings: bindings)
+        return rows.compactMap(Self.decodeFile)
+    }
+
+    public func renameFileLocally(chatID: Int64, messageID: Int64, displayName: String?) throws {
+        let cleaned = displayName?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let value: SQLiteValue = (cleaned?.isEmpty == false) ? .text(cleaned!) : .null
+        try sqlite.execute(
+            "UPDATE files SET display_name = ? WHERE chat_id = ? AND telegram_message_id = ?;",
+            bindings: [value, .integer(chatID), .integer(messageID)]
+        )
+    }
+
+    public func moveFiles(chatID: Int64, messageIDs: [Int64], toFolderID: UUID?) throws {
+        guard !messageIDs.isEmpty else { return }
+        try sqlite.inTransaction {
+            if let folderID = toFolderID {
+                let exists = try sqlite.queryUnlocked(
+                    "SELECT id FROM folders WHERE id = ? AND chat_id = ?;",
+                    bindings: [.text(folderID.uuidString), .integer(chatID)]
+                )
+                guard !exists.isEmpty else {
+                    throw TeleDriveError.folderNotFound
+                }
+            }
+            let folderValue: SQLiteValue = toFolderID.map { .text($0.uuidString) } ?? .null
+            for msgID in messageIDs {
+                try sqlite.executeUnlocked(
+                    "UPDATE files SET folder_id = ? WHERE chat_id = ? AND telegram_message_id = ?;",
+                    bindings: [folderValue, .integer(chatID), .integer(msgID)]
+                )
+            }
+        }
+    }
+
+    // MARK: - Virtual Folders
+
+    @discardableResult
+    public func createFolder(chatID: Int64, name: String, parentID: UUID? = nil) throws -> VirtualFolder {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { throw TeleDriveError.invalidFolderName }
+
+        let now = Date()
+        let folder = VirtualFolder(chatID: chatID, parentID: parentID, name: trimmed, createdAt: now, updatedAt: now)
+        try sqlite.inTransaction {
+            if let parentID {
+                let parentExists = try sqlite.queryUnlocked(
+                    "SELECT id FROM folders WHERE id = ? AND chat_id = ?;",
+                    bindings: [.text(parentID.uuidString), .integer(chatID)]
+                )
+                guard !parentExists.isEmpty else { throw TeleDriveError.folderNotFound }
+            }
+            try sqlite.executeUnlocked(
+                """
+                INSERT INTO folders (id, chat_id, parent_id, name, created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?);
+                """,
+                bindings: [
+                    .text(folder.id.uuidString),
+                    .integer(chatID),
+                    parentID.map { .text($0.uuidString) } ?? .null,
+                    .text(trimmed),
+                    .real(now.timeIntervalSince1970),
+                    .real(now.timeIntervalSince1970)
+                ]
+            )
+        }
+        return folder
+    }
+
+    public func renameFolder(id: UUID, newName: String) throws {
+        let trimmed = newName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { throw TeleDriveError.invalidFolderName }
+        try sqlite.execute(
+            "UPDATE folders SET name = ?, updated_at = ? WHERE id = ?;",
+            bindings: [.text(trimmed), .real(Date().timeIntervalSince1970), .text(id.uuidString)]
+        )
+    }
+
+    /// Deletes a virtual folder and safely reparents any contained files and subfolders to its parent folder (or root).
+    /// Never deletes remote Telegram files.
+    public func deleteFolder(id: UUID) throws {
+        try sqlite.inTransaction {
+            let rows = try sqlite.queryUnlocked("SELECT chat_id, parent_id FROM folders WHERE id = ?;", bindings: [.text(id.uuidString)])
+            guard let row = rows.first, let chatID = row.int64("chat_id") else {
+                throw TeleDriveError.folderNotFound
+            }
+            let parentValue: SQLiteValue = row.string("parent_id").map { .text($0) } ?? .null
+
+            // Reparent files and child folders up to the deleted folder's parent so nothing is orphaned.
+            try sqlite.executeUnlocked(
+                "UPDATE files SET folder_id = ? WHERE chat_id = ? AND folder_id = ?;",
+                bindings: [parentValue, .integer(chatID), .text(id.uuidString)]
+            )
+            try sqlite.executeUnlocked(
+                "UPDATE folders SET parent_id = ?, updated_at = ? WHERE chat_id = ? AND parent_id = ?;",
+                bindings: [parentValue, .real(Date().timeIntervalSince1970), .integer(chatID), .text(id.uuidString)]
+            )
+            try sqlite.executeUnlocked("DELETE FROM folders WHERE id = ?;", bindings: [.text(id.uuidString)])
+        }
+    }
+
+    public func fetchFolders(chatID: Int64, parentID: UUID? = nil, allInChat: Bool = false) throws -> [VirtualFolder] {
+        let rows: [SQLiteRow]
+        if allInChat {
+            rows = try sqlite.query(
+                "SELECT * FROM folders WHERE chat_id = ? ORDER BY LOWER(name) ASC;",
+                bindings: [.integer(chatID)]
+            )
+        } else if let parentID {
+            rows = try sqlite.query(
+                "SELECT * FROM folders WHERE chat_id = ? AND parent_id = ? ORDER BY LOWER(name) ASC;",
+                bindings: [.integer(chatID), .text(parentID.uuidString)]
+            )
+        } else {
+            rows = try sqlite.query(
+                "SELECT * FROM folders WHERE chat_id = ? AND parent_id IS NULL ORDER BY LOWER(name) ASC;",
+                bindings: [.integer(chatID)]
+            )
+        }
+        return rows.compactMap(Self.decodeFolder)
+    }
+
+    public func breadcrumbs(for folderID: UUID?, chatID: Int64) throws -> [VirtualFolder] {
+        guard let folderID else { return [] }
+        let all = try fetchFolders(chatID: chatID, allInChat: true)
+        let byID = Dictionary(uniqueKeysWithValues: all.map { ($0.id, $0) })
+
+        var chain: [VirtualFolder] = []
+        var visited = Set<UUID>()
+        var currentID: UUID? = folderID
+        while let id = currentID, !visited.contains(id), let folder = byID[id] {
+            visited.insert(id)
+            chain.append(folder)
+            currentID = folder.parentID
+        }
+        return chain.reversed()
+    }
+
+    /// Repairs orphaned file `folder_id` references and broken/cyclic folder `parent_id` pointers.
+    @discardableResult
+    public func recoverOrphanedMetadata(chatID: Int64) throws -> Int {
+        try sqlite.inTransaction {
+            try recoverOrphanedMetadataUnlocked(chatID: chatID)
+        }
+    }
+
+    @discardableResult
+    private func recoverOrphanedMetadataUnlocked(chatID: Int64) throws -> Int {
+        let folderRows = try sqlite.queryUnlocked(
+            "SELECT id, parent_id FROM folders WHERE chat_id = ?;",
+            bindings: [.integer(chatID)]
+        )
+        var parentByID: [String: String?] = [:]
+        for row in folderRows {
+            if let id = row.string("id") {
+                parentByID[id] = row.string("parent_id")
+            }
+        }
+        let validIDs = Set(parentByID.keys)
+        var repairedCount = 0
+
+        // 1. Repair folders with missing parents or cycles.
+        for (id, parentOpt) in parentByID {
+            guard let parent = parentOpt else { continue }
+            var broken = !validIDs.contains(parent) || parent == id
+            if !broken {
+                var seen: Set<String> = [id]
+                var cursor: String? = parent
+                while let c = cursor {
+                    if seen.contains(c) {
+                        broken = true
+                        break
+                    }
+                    seen.insert(c)
+                    cursor = parentByID[c] ?? nil
+                }
+            }
+            if broken {
+                try sqlite.executeUnlocked(
+                    "UPDATE folders SET parent_id = NULL WHERE id = ?;",
+                    bindings: [.text(id)]
+                )
+                repairedCount += 1
+            }
+        }
+
+        // 2. Repair files whose folder_id does not exist in `folders`.
+        let orphanFileRows = try sqlite.queryUnlocked(
+            """
+            SELECT telegram_message_id FROM files
+            WHERE chat_id = ? AND folder_id IS NOT NULL
+              AND folder_id NOT IN (SELECT id FROM folders WHERE chat_id = ?);
+            """,
+            bindings: [.integer(chatID), .integer(chatID)]
+        )
+        if !orphanFileRows.isEmpty {
+            try sqlite.executeUnlocked(
+                """
+                UPDATE files SET folder_id = NULL
+                WHERE chat_id = ? AND folder_id IS NOT NULL
+                  AND folder_id NOT IN (SELECT id FROM folders WHERE chat_id = ?);
+                """,
+                bindings: [.integer(chatID), .integer(chatID)]
+            )
+            repairedCount += orphanFileRows.count
+        }
+        return repairedCount
     }
 
     public func fetchFiles(chatID: Int64? = nil) throws -> [DriveFile] {
@@ -477,6 +764,7 @@ public final class StorageDatabase: Sendable {
     public func clearAllUserData() throws {
         try sqlite.inTransaction {
             try sqlite.executeUnlocked("DELETE FROM files;")
+            try sqlite.executeUnlocked("DELETE FROM folders;")
             try sqlite.executeUnlocked("DELETE FROM upload_queue;")
             try sqlite.executeUnlocked("DELETE FROM download_queue;")
             try sqlite.executeUnlocked("DELETE FROM sync_checkpoints;")
@@ -512,12 +800,30 @@ public final class StorageDatabase: Sendable {
             remoteFileID: row.string("remote_file_id") ?? "",
             remoteUniqueID: row.string("remote_unique_id") ?? "",
             name: name,
+            displayName: row.string("display_name"),
+            folderID: row.string("folder_id").flatMap(UUID.init(uuidString:)),
             size: size,
             mimeType: mimeType,
             modifiedAt: Date(timeIntervalSince1970: row.double("modified_at") ?? 0),
             localURL: row.string("local_path").map { URL(fileURLWithPath: $0) },
             sha256: row.string("sha256"),
             isDuplicate: row.bool("is_duplicate")
+        )
+    }
+
+    private static func decodeFolder(_ row: SQLiteRow) -> VirtualFolder? {
+        guard let idStr = row.string("id"),
+              let id = UUID(uuidString: idStr),
+              let chatID = row.int64("chat_id"),
+              let name = row.string("name")
+        else { return nil }
+        return VirtualFolder(
+            id: id,
+            chatID: chatID,
+            parentID: row.string("parent_id").flatMap(UUID.init(uuidString:)),
+            name: name,
+            createdAt: Date(timeIntervalSince1970: row.double("created_at") ?? 0),
+            updatedAt: Date(timeIntervalSince1970: row.double("updated_at") ?? 0)
         )
     }
 

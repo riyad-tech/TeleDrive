@@ -4,15 +4,43 @@ import SwiftUI
 import TeleDriveCore
 import UniformTypeIdentifiers
 
+public enum BrowserViewMode: String, CaseIterable, Identifiable, Sendable {
+    case list = "List"
+    case grid = "Grid"
+    public var id: String { rawValue }
+    public var icon: String { self == .list ? "list.bullet" : "square.grid.2x2" }
+}
+
+public enum SearchScopeMode: String, CaseIterable, Identifiable, Sendable {
+    case currentFolder = "Current Folder"
+    case currentDestination = "This Channel"
+    case allDestinations = "All Channels"
+    public var id: String { rawValue }
+}
+
 @MainActor
 public final class AppModel: ObservableObject {
     @Published public var selectedSection: DriveSection = .allFiles
     @Published public var searchText = ""
+    @Published public var searchScopeMode: SearchScopeMode = .currentFolder
+    @Published public var sortOption: FileSortOption = .dateNewest
+    @Published public var typeFilter: FileTypeCategory?
+    @Published public var viewMode: BrowserViewMode = .list
+    @Published public var isShowingInspector = false
+    @Published public var isShowingDestinationSheet = false
+
+    @Published public var currentFolderID: UUID?
+    @Published public var selectedFileIDs: Set<DriveFile.ID> = []
+    @Published public private(set) var currentFolders: [VirtualFolder] = []
+    @Published public private(set) var allFoldersInDestination: [VirtualFolder] = []
+    @Published public private(set) var breadcrumbs: [VirtualFolder] = []
+
     @Published public private(set) var files: [DriveFile] = []
     @Published public private(set) var uploadTasks: [UploadTaskRecord] = []
     @Published public private(set) var downloadTasks: [DownloadTaskRecord] = []
     @Published public private(set) var operationHistory: [OperationHistoryEntry] = []
     @Published public private(set) var storageDestination: StorageDestination?
+    @Published public private(set) var destinations: [StorageDestination] = []
     @Published public private(set) var isSyncing = false
     @Published public private(set) var lastSyncedAt: Date?
 
@@ -31,6 +59,8 @@ public final class AppModel: ObservableObject {
     public let storageIndex: TelegramStorageIndex
     public let uploadEngine: UploadEngine
     public let downloadEngine: DownloadEngine
+    public let fileManagerService: FileManagerService
+    public let previewCache: PreviewCacheManager
 
     private var cancellables = Set<AnyCancellable>()
     private var didAutoSyncForSession = false
@@ -47,7 +77,6 @@ public final class AppModel: ObservableObject {
             do {
                 resolvedDB = try StorageDatabase()
             } catch {
-                // Fallback to in-memory SQLite only if App Support is unavailable.
                 resolvedDB = try! StorageDatabase(path: ":memory:")
             }
         }
@@ -57,12 +86,19 @@ public final class AppModel: ObservableObject {
         self.storageIndex = TelegramStorageIndex(transport: resolvedTelegram, database: resolvedDB)
         self.uploadEngine = UploadEngine(transport: resolvedTelegram, database: resolvedDB)
         self.downloadEngine = DownloadEngine(transport: resolvedTelegram, database: resolvedDB)
+        self.fileManagerService = FileManagerService(
+            transport: resolvedTelegram,
+            database: resolvedDB,
+            storageIndex: self.storageIndex
+        )
+        self.previewCache = PreviewCacheManager(transport: resolvedTelegram)
         self.themeChoice = UserDefaults.standard.string(forKey: "teleDrive.theme") ?? "System"
         self.authState = resolvedTelegram.authState
         self.connectionState = resolvedTelegram.connectionState
 
         bindServices()
         applyAuthState(resolvedTelegram.authState)
+        reloadFolders()
         refreshOperationHistory()
     }
 
@@ -92,6 +128,14 @@ public final class AppModel: ObservableObject {
             .receive(on: DispatchQueue.main)
             .sink { [weak self] dest in
                 self?.storageDestination = dest
+                self?.reloadFolders()
+            }
+            .store(in: &cancellables)
+
+        storageIndex.$destinations
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] list in
+                self?.destinations = list
             }
             .store(in: &cancellables)
 
@@ -184,20 +228,72 @@ public final class AppModel: ObservableObject {
         }
     }
 
-    // MARK: - Computed Views & Metrics
+    // MARK: - Query-Powered Visible Files
 
     public var visibleFiles: [DriveFile] {
-        let filtered = searchText.isEmpty
-            ? files
-            : files.filter { $0.name.localizedCaseInsensitiveContains(searchText) }
+        let activeChatID = storageDestination?.chatID
+        let scope: FileSearchScope
         switch selectedSection {
         case .allFiles:
-            return filtered
-        case .recent:
-            return Array(filtered.sorted(by: { $0.modifiedAt > $1.modifiedAt }).prefix(30))
+            if let activeChatID {
+                switch searchScopeMode {
+                case .currentFolder:
+                    scope = .currentFolder(chatID: activeChatID, folderID: currentFolderID)
+                case .currentDestination:
+                    scope = .currentDestination(chatID: activeChatID)
+                case .allDestinations:
+                    scope = .allDestinations
+                }
+            } else {
+                scope = .allDestinations
+            }
+        case .recent, .largeFiles, .duplicates:
+            if let activeChatID, searchScopeMode != .allDestinations {
+                scope = .currentDestination(chatID: activeChatID)
+            } else {
+                scope = .allDestinations
+            }
         case .uploads, .downloads, .activity:
-            return filtered
+            scope = activeChatID.map { .currentDestination(chatID: $0) } ?? .allDestinations
         }
+
+        let quickFilter: FileQuickFilter
+        switch selectedSection {
+        case .recent: quickFilter = .recent(days: 14)
+        case .largeFiles: quickFilter = .largeFiles(minBytes: 50 * 1024 * 1024)
+        case .duplicates: quickFilter = .duplicates
+        default: quickFilter = .none
+        }
+
+        let query = FileSearchQuery(
+            text: searchText,
+            typeFilter: typeFilter,
+            quickFilter: quickFilter,
+            sort: sortOption,
+            scope: scope
+        )
+        return (try? fileManagerService.search(query)) ?? []
+    }
+
+    public var visibleFolders: [VirtualFolder] {
+        guard selectedSection == .allFiles else { return [] }
+        let trimmed = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty {
+            return currentFolders
+        }
+        return currentFolders.filter { $0.name.localizedCaseInsensitiveContains(trimmed) }
+    }
+
+    public var selectedFiles: [DriveFile] {
+        let visible = visibleFiles
+        return visible.filter { selectedFileIDs.contains($0.id) }
+    }
+
+    public var inspectedFile: DriveFile? {
+        if let firstSelected = selectedFiles.first {
+            return firstSelected
+        }
+        return nil
     }
 
     public var totalStoredBytes: Int64 {
@@ -222,6 +318,195 @@ public final class AppModel: ObservableObject {
 
     public var failedDownloads: [DownloadTaskRecord] {
         downloadTasks.filter { $0.status == .failed }
+    }
+
+    // MARK: - Folder Navigation & CRUD
+
+    public func reloadFolders() {
+        guard let chatID = storageDestination?.chatID else {
+            currentFolders = []
+            allFoldersInDestination = []
+            breadcrumbs = []
+            return
+        }
+        currentFolders = (try? fileManagerService.childFolders(chatID: chatID, parentID: currentFolderID)) ?? []
+        allFoldersInDestination = (try? fileManagerService.allFolders(chatID: chatID)) ?? []
+        breadcrumbs = (try? fileManagerService.breadcrumbs(for: currentFolderID, chatID: chatID)) ?? []
+    }
+
+    public func openFolder(_ folderID: UUID?) {
+        currentFolderID = folderID
+        selectedFileIDs.removeAll()
+        reloadFolders()
+    }
+
+    public func createFolder(name: String) {
+        guard let chatID = storageDestination?.chatID else { return }
+        do {
+            let created = try fileManagerService.createFolder(chatID: chatID, name: name, parentID: currentFolderID)
+            reloadFolders()
+            statusMessage = "Created folder \"\(created.name)\"."
+        } catch {
+            errorBanner = error.localizedDescription
+        }
+    }
+
+    public func renameFolder(_ folder: VirtualFolder, newName: String) {
+        do {
+            try fileManagerService.renameFolder(id: folder.id, newName: newName)
+            reloadFolders()
+            statusMessage = "Renamed folder to \"\(newName)\"."
+        } catch {
+            errorBanner = error.localizedDescription
+        }
+    }
+
+    public func deleteFolder(_ folder: VirtualFolder) {
+        do {
+            if currentFolderID == folder.id {
+                currentFolderID = folder.parentID
+            }
+            try fileManagerService.deleteFolder(id: folder.id)
+            reloadFolders()
+            storageIndex.loadCachedState()
+            statusMessage = "Deleted folder \"\(folder.name)\". Contained files moved up."
+        } catch {
+            errorBanner = error.localizedDescription
+        }
+    }
+
+    public func folderPathDescription(for file: DriveFile) -> String {
+        guard let folderID = file.folderID else {
+            return storageDestination?.title ?? "Root"
+        }
+        let chain = (try? fileManagerService.breadcrumbs(for: folderID, chatID: file.chatID)) ?? []
+        if chain.isEmpty { return "Root" }
+        return chain.map(\.name).joined(separator: " / ")
+    }
+
+    // MARK: - File Organization & Remote Deletion
+
+    public func renameFileLocally(_ file: DriveFile, newDisplayName: String) {
+        do {
+            try fileManagerService.renameFileLocally(
+                chatID: file.chatID,
+                messageID: file.telegramMessageID,
+                displayName: newDisplayName
+            )
+            statusMessage = "Updated local display name to \"\(newDisplayName)\"."
+        } catch {
+            errorBanner = error.localizedDescription
+        }
+    }
+
+    public func moveFiles(_ filesToMove: [DriveFile], toFolderID: UUID?) {
+        guard !filesToMove.isEmpty else { return }
+        let grouped = Dictionary(grouping: filesToMove, by: \.chatID)
+        do {
+            for (chatID, group) in grouped {
+                try fileManagerService.moveFiles(
+                    chatID: chatID,
+                    messageIDs: group.map(\.telegramMessageID),
+                    toFolderID: toFolderID
+                )
+            }
+            selectedFileIDs.removeAll()
+            reloadFolders()
+            statusMessage = "Moved \(filesToMove.count) file(s)."
+        } catch {
+            errorBanner = error.localizedDescription
+        }
+    }
+
+    public func deleteRemoteFiles(_ filesToDelete: [DriveFile], confirmed: Bool) async {
+        guard !filesToDelete.isEmpty else { return }
+        let grouped = Dictionary(grouping: filesToDelete, by: \.chatID)
+        do {
+            for (chatID, group) in grouped {
+                try await fileManagerService.deleteRemoteFiles(
+                    chatID: chatID,
+                    messageIDs: group.map(\.telegramMessageID),
+                    confirmed: confirmed
+                )
+            }
+            selectedFileIDs.removeAll()
+            refreshOperationHistory()
+            statusMessage = "Deleted \(filesToDelete.count) file(s) from Telegram."
+        } catch {
+            errorBanner = error.localizedDescription
+        }
+    }
+
+    // MARK: - Quick Look Preview
+
+    public func previewFile(_ file: DriveFile) {
+        errorBanner = nil
+        Task {
+            do {
+                statusMessage = "Preparing Quick Look preview for \(file.effectiveName)…"
+                let url = try await previewCache.preparePreviewURL(for: file)
+                QuickLookPresenter.shared.present(urls: [url])
+                statusMessage = "Previewing \(file.effectiveName)."
+            } catch {
+                errorBanner = error.localizedDescription
+                statusMessage = error.localizedDescription
+            }
+        }
+    }
+
+    public func previewSelectedFiles() {
+        guard let first = selectedFiles.first else { return }
+        previewFile(first)
+    }
+
+    // MARK: - Multi-Channel Storage
+
+    public func switchDestination(_ dest: StorageDestination) {
+        do {
+            try fileManagerService.switchDestination(dest)
+            currentFolderID = nil
+            selectedFileIDs.removeAll()
+            reloadFolders()
+            statusMessage = "Switched to \(dest.title)."
+            Task { await refreshFiles(fullReconcile: false) }
+        } catch {
+            errorBanner = error.localizedDescription
+        }
+    }
+
+    public func addDestination(_ dest: StorageDestination) {
+        do {
+            try fileManagerService.addDestination(dest, makeActive: true)
+            currentFolderID = nil
+            selectedFileIDs.removeAll()
+            reloadFolders()
+            statusMessage = "Added storage channel \"\(dest.title)\"."
+            Task { await refreshFiles(fullReconcile: false) }
+        } catch {
+            errorBanner = error.localizedDescription
+        }
+    }
+
+    @discardableResult
+    public func createPrivateChannel(title: String, description: String) async throws -> StorageDestination {
+        let created = try await fileManagerService.createPrivateChannel(title: title, description: description)
+        currentFolderID = nil
+        selectedFileIDs.removeAll()
+        reloadFolders()
+        statusMessage = "Created private storage channel \"\(created.title)\"."
+        return created
+    }
+
+    public func removeDestination(_ dest: StorageDestination) {
+        do {
+            try fileManagerService.removeDestination(chatID: dest.chatID)
+            currentFolderID = nil
+            selectedFileIDs.removeAll()
+            reloadFolders()
+            statusMessage = "Removed \"\(dest.title)\" from TeleDrive (remote Telegram messages were not deleted)."
+        } catch {
+            errorBanner = error.localizedDescription
+        }
     }
 
     // MARK: - Lifecycle & Auth Actions
@@ -264,12 +549,19 @@ public final class AppModel: ObservableObject {
         uploadEngine.resetLocalQueue()
         downloadEngine.resetLocalQueue()
         storageIndex.resetLocalIndex()
+        previewCache.clearCache()
         try? database.clearAllUserData()
         files = []
+        currentFolders = []
+        allFoldersInDestination = []
+        breadcrumbs = []
+        currentFolderID = nil
+        selectedFileIDs.removeAll()
         uploadTasks = []
         downloadTasks = []
         operationHistory = []
         storageDestination = nil
+        destinations = []
         lastSyncedAt = nil
     }
 
@@ -338,7 +630,7 @@ public final class AppModel: ObservableObject {
             return
         }
         let downloadsDir = FileManager.default.urls(for: .downloadsDirectory, in: .userDomainMask)[0]
-        let destination = FileMetadataExtractor.uniqueDestinationURL(in: downloadsDir, preferredFileName: file.name)
+        let destination = FileMetadataExtractor.uniqueDestinationURL(in: downloadsDir, preferredFileName: file.effectiveName)
         startDownload(file: file, destinationURL: destination)
     }
 
@@ -348,8 +640,8 @@ public final class AppModel: ObservableObject {
             return
         }
         let panel = NSSavePanel()
-        panel.title = "Save \(file.name)"
-        panel.nameFieldStringValue = file.name
+        panel.title = "Save \(file.effectiveName)"
+        panel.nameFieldStringValue = file.effectiveName
         panel.canCreateDirectories = true
 
         if panel.runModal() == .OK, let url = panel.url {
@@ -362,7 +654,7 @@ public final class AppModel: ObservableObject {
         Task {
             do {
                 _ = try await downloadEngine.enqueueDownload(file: file, destinationURL: destinationURL)
-                statusMessage = "Downloading \(file.name)…"
+                statusMessage = "Downloading \(file.effectiveName)…"
             } catch {
                 errorBanner = error.localizedDescription
                 statusMessage = "Download failed: \(error.localizedDescription)"
@@ -405,6 +697,7 @@ public final class AppModel: ObservableObject {
         errorBanner = nil
         do {
             let synced = try await storageIndex.sync(fullReconcile: fullReconcile)
+            reloadFolders()
             statusMessage = "\(synced.count) files synced from \(storageDestination?.title ?? "Telegram")."
             refreshOperationHistory()
         } catch {

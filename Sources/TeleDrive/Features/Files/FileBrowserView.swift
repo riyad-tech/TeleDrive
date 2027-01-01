@@ -4,28 +4,65 @@ import UniformTypeIdentifiers
 
 struct FileBrowserView: View {
     @EnvironmentObject private var model: AppModel
-    @State private var selectedFileID: DriveFile.ID?
     @State private var isDropTargeted = false
 
+    // Modal state for folders & files
+    @State private var isShowingNewFolderSheet = false
+    @State private var newFolderName = ""
+
+    @State private var folderToRename: VirtualFolder?
+    @State private var renameFolderText = ""
+
+    @State private var fileToRename: DriveFile?
+    @State private var renameFileText = ""
+
+    @State private var filesToMove: [DriveFile] = []
+    @State private var isShowingMoveSheet = false
+
+    @State private var filesToDelete: [DriveFile] = []
+    @State private var isShowingDeleteConfirmation = false
+
     var body: some View {
-        VStack(spacing: 0) {
-            headerBar
+        HStack(spacing: 0) {
+            VStack(spacing: 0) {
+                headerBar
 
-            if let errorBanner = model.errorBanner {
-                errorStrip(errorBanner)
+                if model.isConnected && model.selectedSection == .allFiles {
+                    breadcrumbAndControlsBar
+                } else if model.isConnected {
+                    filterControlsBar
+                }
+
+                if let errorBanner = model.errorBanner {
+                    errorStrip(errorBanner)
+                }
+
+                if !model.selectedFiles.isEmpty {
+                    bulkActionBar
+                }
+
+                if !model.activeUploads.isEmpty || !model.activeDownloads.isEmpty {
+                    activeTransfersStrip
+                }
+
+                if !model.failedUploads.isEmpty {
+                    failedUploadsStrip
+                }
+
+                mainContent
             }
+            .background(Color(nsColor: .windowBackgroundColor))
 
-            if !model.activeUploads.isEmpty || !model.activeDownloads.isEmpty {
-                activeTransfersStrip
+            if model.isShowingInspector, let inspected = model.inspectedFile {
+                Divider()
+                FileInspectorView(
+                    file: inspected,
+                    onRename: { beginRenameFile($0) },
+                    onMove: { beginMoveFiles($0) },
+                    onDelete: { beginDeleteFiles($0) }
+                )
             }
-
-            if !model.failedUploads.isEmpty {
-                failedUploadsStrip
-            }
-
-            mainContent
         }
-        .background(Color(nsColor: .windowBackgroundColor))
         .overlay {
             if isDropTargeted && model.isConnected {
                 RoundedRectangle(cornerRadius: 12)
@@ -45,129 +82,246 @@ struct FileBrowserView: View {
             }
         }
         .onDrop(of: [.fileURL], isTargeted: $isDropTargeted) { providers in
-            handleDrop(providers: providers)
+            handleExternalFileDrop(providers: providers)
+        }
+        // Native Quick Look Spacebar shortcut
+        .background {
+            Button("") { model.previewSelectedFiles() }
+                .keyboardShortcut(.space, modifiers: [])
+                .hidden()
+            Button("") {
+                newFolderName = ""
+                isShowingNewFolderSheet = true
+            }
+            .keyboardShortcut("n", modifiers: [.command, .shift])
+            .hidden()
+        }
+        .sheet(isPresented: $isShowingNewFolderSheet) {
+            namePromptSheet(
+                title: "New Virtual Folder",
+                subtitle: "Organize Telegram files locally inside \(model.storageDestination?.title ?? "Saved Messages").",
+                placeholder: "Folder name",
+                text: $newFolderName,
+                confirmLabel: "Create"
+            ) {
+                model.createFolder(name: newFolderName)
+                isShowingNewFolderSheet = false
+            }
+        }
+        .sheet(item: $folderToRename) { folder in
+            namePromptSheet(
+                title: "Rename Folder",
+                subtitle: "Update the virtual folder name in local metadata.",
+                placeholder: "Folder name",
+                text: $renameFolderText,
+                confirmLabel: "Rename"
+            ) {
+                model.renameFolder(folder, newName: renameFolderText)
+                folderToRename = nil
+            }
+        }
+        .sheet(item: $fileToRename) { file in
+            namePromptSheet(
+                title: "Rename Local Display Name",
+                subtitle: "Changes the display name in TeleDrive only. Telegram's remote document filename (\(file.name)) remains unchanged.",
+                placeholder: file.name,
+                text: $renameFileText,
+                confirmLabel: "Save"
+            ) {
+                model.renameFileLocally(file, newDisplayName: renameFileText)
+                fileToRename = nil
+            }
+        }
+        .sheet(isPresented: $isShowingMoveSheet) {
+            moveFilesSheet
+        }
+        .confirmationDialog(
+            "Delete \(filesToDelete.count) file(s) from Telegram?",
+            isPresented: $isShowingDeleteConfirmation,
+            titleVisibility: .visible
+        ) {
+            Button("Delete Permanently from Telegram", role: .destructive) {
+                let targets = filesToDelete
+                filesToDelete = []
+                Task { await model.deleteRemoteFiles(targets, confirmed: true) }
+            }
+            Button("Cancel", role: .cancel) { filesToDelete = [] }
+        } message: {
+            Text("This deletes the message(s) from Telegram as well as TeleDrive's local index. This cannot be undone.")
         }
     }
 
+    // MARK: - Header & Controls
+
     private var headerBar: some View {
-        HStack(alignment: .center, spacing: 14) {
-            VStack(alignment: .leading, spacing: 4) {
+        HStack(alignment: .center, spacing: 12) {
+            VStack(alignment: .leading, spacing: 3) {
                 HStack(spacing: 8) {
                     Text(model.selectedSection.rawValue)
-                        .font(.largeTitle.bold())
+                        .font(.title.bold())
                     if model.isSyncing {
                         ProgressView().controlSize(.small)
                     }
                 }
                 Text(model.statusMessage)
-                    .font(.subheadline)
+                    .font(.caption)
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
             }
 
             Spacer()
 
-            TextField("Search files", text: $model.searchText)
+            Picker("Scope", selection: $model.searchScopeMode) {
+                ForEach(SearchScopeMode.allCases) { scope in
+                    Text(scope.rawValue).tag(scope)
+                }
+            }
+            .pickerStyle(.menu)
+            .frame(width: 125)
+
+            TextField("Search name, extension, type…", text: $model.searchText)
                 .textFieldStyle(.roundedBorder)
-                .frame(width: 220)
+                .frame(width: 210)
         }
-        .padding(.horizontal, 24)
-        .padding(.top, 20)
-        .padding(.bottom, 14)
+        .padding(.horizontal, 20)
+        .padding(.top, 16)
+        .padding(.bottom, 10)
     }
 
-    private func errorStrip(_ message: String) -> some View {
+    private var breadcrumbAndControlsBar: some View {
         HStack(spacing: 10) {
-            Image(systemName: "exclamationmark.triangle.fill")
-                .foregroundStyle(.red)
-            Text(message)
-                .font(.caption)
-                .lineLimit(2)
+            // Breadcrumbs
+            HStack(spacing: 4) {
+                Button {
+                    model.openFolder(nil)
+                } label: {
+                    Label(model.storageDestination?.title ?? "Saved Messages", systemImage: "house")
+                        .font(.caption.weight(model.currentFolderID == nil ? .semibold : .regular))
+                }
+                .buttonStyle(.plain)
+                .onDrop(of: [.text], isTargeted: nil) { providers in
+                    handleInternalFileDrop(providers: providers, targetFolderID: nil)
+                }
+
+                ForEach(model.breadcrumbs) { crumb in
+                    Image(systemName: "chevron.right")
+                        .font(.caption2)
+                        .foregroundStyle(.tertiary)
+                    Button {
+                        model.openFolder(crumb.id)
+                    } label: {
+                        Text(crumb.name)
+                            .font(.caption.weight(model.currentFolderID == crumb.id ? .semibold : .regular))
+                    }
+                    .buttonStyle(.plain)
+                    .onDrop(of: [.text], isTargeted: nil) { providers in
+                        handleInternalFileDrop(providers: providers, targetFolderID: crumb.id)
+                    }
+                }
+            }
+
             Spacer()
+
             Button {
-                model.errorBanner = nil
+                newFolderName = ""
+                isShowingNewFolderSheet = true
             } label: {
-                Image(systemName: "xmark")
-                    .font(.caption)
-            }
-            .buttonStyle(.plain)
-        }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 8)
-        .background(Color.red.opacity(0.1), in: RoundedRectangle(cornerRadius: 8))
-        .padding(.horizontal, 24)
-        .padding(.bottom, 10)
-    }
-
-    private var activeTransfersStrip: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            ForEach(model.activeUploads.prefix(2)) { task in
-                HStack(spacing: 10) {
-                    Image(systemName: "arrow.up.circle.fill").foregroundStyle(Color.accentColor)
-                    VStack(alignment: .leading, spacing: 3) {
-                        HStack {
-                            Text(task.fileName).font(.caption.weight(.medium)).lineLimit(1)
-                            Spacer()
-                            Text("\(Int(task.progress * 100))%")
-                                .font(.caption2.monospacedDigit())
-                                .foregroundStyle(.secondary)
-                        }
-                        ProgressView(value: task.progress)
-                    }
-                    Button { model.cancelUpload(task) } label: {
-                        Image(systemName: "xmark.circle").foregroundStyle(.secondary)
-                    }
-                    .buttonStyle(.plain)
-                    .help("Cancel upload")
-                }
-            }
-
-            ForEach(model.activeDownloads.prefix(2)) { task in
-                HStack(spacing: 10) {
-                    Image(systemName: "arrow.down.circle.fill").foregroundStyle(.green)
-                    VStack(alignment: .leading, spacing: 3) {
-                        HStack {
-                            Text(task.fileName).font(.caption.weight(.medium)).lineLimit(1)
-                            Spacer()
-                            Text("\(Int(task.progress * 100))%")
-                                .font(.caption2.monospacedDigit())
-                                .foregroundStyle(.secondary)
-                        }
-                        ProgressView(value: task.progress)
-                    }
-                    Button { model.cancelDownload(task) } label: {
-                        Image(systemName: "xmark.circle").foregroundStyle(.secondary)
-                    }
-                    .buttonStyle(.plain)
-                    .help("Cancel download")
-                }
-            }
-        }
-        .padding(12)
-        .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 10))
-        .padding(.horizontal, 24)
-        .padding(.bottom, 10)
-    }
-
-    private var failedUploadsStrip: some View {
-        HStack(spacing: 10) {
-            Image(systemName: "arrow.up.circle.badge.exclamationmark")
-                .foregroundStyle(.orange)
-            Text("\(model.failedUploads.count) upload(s) failed.")
-                .font(.caption.weight(.medium))
-            Spacer()
-            Button("View & Retry") {
-                model.selectedSection = .uploads
+                Label("New Folder", systemImage: "folder.badge.plus")
             }
             .buttonStyle(.bordered)
             .controlSize(.small)
+
+            sortAndFilterPickers
+        }
+        .padding(.horizontal, 20)
+        .padding(.bottom, 10)
+    }
+
+    private var filterControlsBar: some View {
+        HStack {
+            Spacer()
+            sortAndFilterPickers
+        }
+        .padding(.horizontal, 20)
+        .padding(.bottom, 10)
+    }
+
+    private var sortAndFilterPickers: some View {
+        HStack(spacing: 8) {
+            Picker("Type", selection: $model.typeFilter) {
+                Text("All Types").tag(FileTypeCategory?.none)
+                ForEach(FileTypeCategory.allCases) { category in
+                    Text(category.rawValue).tag(FileTypeCategory?.some(category))
+                }
+            }
+            .pickerStyle(.menu)
+            .controlSize(.small)
+            .frame(width: 110)
+
+            Picker("Sort", selection: $model.sortOption) {
+                ForEach(FileSortOption.allCases) { option in
+                    Text(option.rawValue).tag(option)
+                }
+            }
+            .pickerStyle(.menu)
+            .controlSize(.small)
+            .frame(width: 155)
+
+            Picker("View", selection: $model.viewMode) {
+                ForEach(BrowserViewMode.allCases) { mode in
+                    Image(systemName: mode.icon).tag(mode)
+                }
+            }
+            .pickerStyle(.segmented)
+            .controlSize(.small)
+            .frame(width: 68)
+        }
+    }
+
+    private var bulkActionBar: some View {
+        HStack(spacing: 10) {
+            Text("\(model.selectedFiles.count) selected")
+                .font(.caption.weight(.semibold))
+            Spacer()
+            Button {
+                model.previewSelectedFiles()
+            } label: {
+                Label("Quick Look", systemImage: "eye")
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.small)
+
+            Button {
+                beginMoveFiles(model.selectedFiles)
+            } label: {
+                Label("Move…", systemImage: "folder")
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.small)
+
+            Button(role: .destructive) {
+                beginDeleteFiles(model.selectedFiles)
+            } label: {
+                Label("Delete…", systemImage: "trash")
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.small)
+
+            Button("Clear") {
+                model.selectedFileIDs.removeAll()
+            }
+            .buttonStyle(.plain)
+            .font(.caption)
+            .foregroundStyle(.secondary)
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 8)
-        .background(Color.orange.opacity(0.1), in: RoundedRectangle(cornerRadius: 8))
-        .padding(.horizontal, 24)
-        .padding(.bottom, 10)
+        .background(Color.accentColor.opacity(0.08), in: RoundedRectangle(cornerRadius: 8))
+        .padding(.horizontal, 20)
+        .padding(.bottom, 8)
     }
+
+    // MARK: - Main Content (Grid & List)
 
     @ViewBuilder
     private var mainContent: some View {
@@ -175,20 +329,20 @@ struct FileBrowserView: View {
             ContentUnavailableView {
                 Label("Connect Telegram", systemImage: "paperplane")
             } description: {
-                Text("Sign in with your Telegram account to use Saved Messages as your private macOS cloud storage.")
+                Text("Sign in with your Telegram account to use Saved Messages and private channels as your macOS cloud storage.")
             } actions: {
                 Button("Connect Telegram") { model.connect() }
                     .buttonStyle(.borderedProminent)
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
-        } else if model.visibleFiles.isEmpty {
+        } else if model.visibleFiles.isEmpty && model.visibleFolders.isEmpty {
             ContentUnavailableView {
-                Label(model.searchText.isEmpty ? "No files in storage yet" : "No matching files", systemImage: "folder")
+                Label(model.searchText.isEmpty ? "No files here" : "No matching files", systemImage: "folder")
             } description: {
                 Text(
                     model.searchText.isEmpty
-                        ? "Drag and drop files here or click Upload to store documents in Telegram Saved Messages."
-                        : "Try a different search query."
+                        ? "Drag and drop files here, create a virtual folder, or click Upload."
+                        : "Try broadening your search scope or clearing filters."
                 )
             } actions: {
                 if model.searchText.isEmpty {
@@ -203,14 +357,136 @@ struct FileBrowserView: View {
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
+        } else if model.viewMode == .grid {
+            gridView
         } else {
-            Table(model.visibleFiles, selection: $selectedFileID) {
+            listView
+        }
+    }
+
+    private var gridView: some View {
+        ScrollView {
+            LazyVGrid(columns: [GridItem(.adaptive(minimum: 150, maximum: 190), spacing: 14)], spacing: 14) {
+                ForEach(model.visibleFolders) { folder in
+                    folderGridCard(folder)
+                }
+                ForEach(model.visibleFiles) { file in
+                    fileGridCard(file)
+                }
+            }
+            .padding(20)
+        }
+    }
+
+    private func folderGridCard(_ folder: VirtualFolder) -> some View {
+        VStack(spacing: 8) {
+            Image(systemName: "folder.fill")
+                .font(.system(size: 42))
+                .foregroundStyle(Color.accentColor)
+                .frame(height: 64)
+            Text(folder.name)
+                .font(.callout.weight(.medium))
+                .lineLimit(2)
+                .multilineTextAlignment(.center)
+        }
+        .frame(maxWidth: .infinity, minHeight: 120)
+        .padding(10)
+        .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 10))
+        .onTapGesture(count: 2) { model.openFolder(folder.id) }
+        .onTapGesture(count: 1) { model.openFolder(folder.id) }
+        .onDrop(of: [.text], isTargeted: nil) { providers in
+            handleInternalFileDrop(providers: providers, targetFolderID: folder.id)
+        }
+        .contextMenu { folderContextMenu(folder) }
+    }
+
+    private func fileGridCard(_ file: DriveFile) -> some View {
+        let isSelected = model.selectedFileIDs.contains(file.id)
+        return VStack(spacing: 8) {
+            FileThumbnailView(
+                file: file,
+                cachedURL: model.previewCache.existingCachedURL(for: file),
+                size: 64
+            )
+            Text(file.effectiveName)
+                .font(.callout.weight(.medium))
+                .lineLimit(2)
+                .multilineTextAlignment(.center)
+            HStack(spacing: 4) {
+                Text(file.formattedSize)
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                if file.isDuplicate {
+                    Image(systemName: "doc.on.doc.fill")
+                        .font(.caption2)
+                        .foregroundStyle(.orange)
+                }
+            }
+        }
+        .frame(maxWidth: .infinity, minHeight: 132)
+        .padding(10)
+        .background(
+            isSelected ? Color.accentColor.opacity(0.15) : Color(nsColor: .controlBackgroundColor),
+            in: RoundedRectangle(cornerRadius: 10)
+        )
+        .overlay {
+            RoundedRectangle(cornerRadius: 10)
+                .strokeBorder(isSelected ? Color.accentColor : Color.clear, lineWidth: 1.5)
+        }
+        .onTapGesture(count: 2) { model.previewFile(file) }
+        .onTapGesture(count: 1) {
+            if NSEvent.modifierFlags.contains(.command) {
+                if isSelected {
+                    model.selectedFileIDs.remove(file.id)
+                } else {
+                    model.selectedFileIDs.insert(file.id)
+                }
+            } else {
+                model.selectedFileIDs = [file.id]
+            }
+        }
+        .onDrag {
+            NSItemProvider(object: String(file.telegramMessageID) as NSString)
+        }
+        .contextMenu { fileContextMenu(file) }
+    }
+
+    private var listView: some View {
+        VStack(spacing: 0) {
+            if !model.visibleFolders.isEmpty {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 10) {
+                        ForEach(model.visibleFolders) { folder in
+                            Button {
+                                model.openFolder(folder.id)
+                            } label: {
+                                HStack(spacing: 6) {
+                                    Image(systemName: "folder.fill").foregroundStyle(Color.accentColor)
+                                    Text(folder.name).font(.callout)
+                                }
+                                .padding(.horizontal, 12)
+                                .padding(.vertical, 7)
+                                .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 8))
+                            }
+                            .buttonStyle(.plain)
+                            .onDrop(of: [.text], isTargeted: nil) { providers in
+                                handleInternalFileDrop(providers: providers, targetFolderID: folder.id)
+                            }
+                            .contextMenu { folderContextMenu(folder) }
+                        }
+                    }
+                    .padding(.horizontal, 20)
+                    .padding(.bottom, 8)
+                }
+            }
+
+            Table(model.visibleFiles, selection: $model.selectedFileIDs) {
                 TableColumn("Name") { file in
                     HStack(spacing: 8) {
                         Image(systemName: file.symbol)
                             .foregroundStyle(Color.accentColor)
                             .frame(width: 18)
-                        Text(file.name)
+                        Text(file.effectiveName)
                             .lineLimit(1)
                         if file.isDuplicate {
                             Text("Duplicate")
@@ -221,47 +497,265 @@ struct FileBrowserView: View {
                                 .foregroundStyle(.orange)
                         }
                     }
+                    .onDrag {
+                        NSItemProvider(object: String(file.telegramMessageID) as NSString)
+                    }
+                    .contextMenu { fileContextMenu(file) }
                 }
+
+                TableColumn("Type") { file in
+                    Text(file.fileCategory.rawValue)
+                        .foregroundStyle(.secondary)
+                }
+                .width(90)
 
                 TableColumn("Size") { file in
                     Text(file.formattedSize)
                         .foregroundStyle(.secondary)
                         .monospacedDigit()
                 }
-                .width(96)
+                .width(92)
 
                 TableColumn("Modified") { file in
                     Text(file.modifiedAt.formatted(date: .abbreviated, time: .shortened))
                         .foregroundStyle(.secondary)
                 }
-                .width(160)
+                .width(155)
 
                 TableColumn("Actions") { file in
                     HStack(spacing: 6) {
-                        Button {
-                            model.downloadToDownloadsFolder(file)
-                        } label: {
+                        Button { model.previewFile(file) } label: {
+                            Image(systemName: "eye")
+                        }
+                        .buttonStyle(.borderless)
+                        .help("Quick Look (Space)")
+
+                        Button { model.downloadToDownloadsFolder(file) } label: {
                             Image(systemName: "arrow.down.circle")
                         }
                         .buttonStyle(.borderless)
-                        .help("Download to Downloads folder")
+                        .help("Download to ~/Downloads")
 
-                        Button {
-                            model.presentSaveAsPanel(for: file)
-                        } label: {
+                        Button { model.presentSaveAsPanel(for: file) } label: {
                             Image(systemName: "square.and.arrow.down")
                         }
                         .buttonStyle(.borderless)
                         .help("Save As…")
                     }
                 }
-                .width(72)
+                .width(92)
             }
-            .padding(.horizontal, 16)
+            .padding(.horizontal, 14)
         }
     }
 
-    private func handleDrop(providers: [NSItemProvider]) -> Bool {
+    // MARK: - Context Menus
+
+    @ViewBuilder
+    private func folderContextMenu(_ folder: VirtualFolder) -> some View {
+        Button("Open") { model.openFolder(folder.id) }
+        Button("Rename Folder…") {
+            renameFolderText = folder.name
+            folderToRename = folder
+        }
+        Divider()
+        Button("Delete Folder", role: .destructive) {
+            model.deleteFolder(folder)
+        }
+    }
+
+    @ViewBuilder
+    private func fileContextMenu(_ file: DriveFile) -> some View {
+        let targets = model.selectedFileIDs.contains(file.id) && model.selectedFiles.count > 1
+            ? model.selectedFiles
+            : [file]
+
+        Button("Quick Look") { model.previewFile(file) }
+        Button("Download to Downloads") { model.downloadToDownloadsFolder(file) }
+        Button("Save As…") { model.presentSaveAsPanel(for: file) }
+        Divider()
+        Button("Rename Display Name…") { beginRenameFile(file) }
+        Button(targets.count > 1 ? "Move \(targets.count) Files to Folder…" : "Move to Folder…") {
+            beginMoveFiles(targets)
+        }
+        Button("Inspect File") {
+            model.selectedFileIDs = [file.id]
+            model.isShowingInspector = true
+        }
+        Divider()
+        Button(
+            targets.count > 1 ? "Delete \(targets.count) Files from Telegram…" : "Delete from Telegram…",
+            role: .destructive
+        ) {
+            beginDeleteFiles(targets)
+        }
+    }
+
+    // MARK: - Strips & Sheets
+
+    private func errorStrip(_ message: String) -> some View {
+        HStack(spacing: 10) {
+            Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.red)
+            Text(message).font(.caption).lineLimit(2)
+            Spacer()
+            Button { model.errorBanner = nil } label: {
+                Image(systemName: "xmark").font(.caption)
+            }
+            .buttonStyle(.plain)
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 8)
+        .background(Color.red.opacity(0.1), in: RoundedRectangle(cornerRadius: 8))
+        .padding(.horizontal, 20)
+        .padding(.bottom, 8)
+    }
+
+    private var activeTransfersStrip: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            ForEach(model.activeUploads.prefix(2)) { task in
+                HStack(spacing: 10) {
+                    Image(systemName: "arrow.up.circle.fill").foregroundStyle(Color.accentColor)
+                    VStack(alignment: .leading, spacing: 3) {
+                        HStack {
+                            Text(task.fileName).font(.caption.weight(.medium)).lineLimit(1)
+                            Spacer()
+                            Text("\(Int(task.progress * 100))%").font(.caption2.monospacedDigit()).foregroundStyle(.secondary)
+                        }
+                        ProgressView(value: task.progress)
+                    }
+                    Button { model.cancelUpload(task) } label: {
+                        Image(systemName: "xmark.circle").foregroundStyle(.secondary)
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+            ForEach(model.activeDownloads.prefix(2)) { task in
+                HStack(spacing: 10) {
+                    Image(systemName: "arrow.down.circle.fill").foregroundStyle(.green)
+                    VStack(alignment: .leading, spacing: 3) {
+                        HStack {
+                            Text(task.fileName).font(.caption.weight(.medium)).lineLimit(1)
+                            Spacer()
+                            Text("\(Int(task.progress * 100))%").font(.caption2.monospacedDigit()).foregroundStyle(.secondary)
+                        }
+                        ProgressView(value: task.progress)
+                    }
+                    Button { model.cancelDownload(task) } label: {
+                        Image(systemName: "xmark.circle").foregroundStyle(.secondary)
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+        }
+        .padding(12)
+        .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 10))
+        .padding(.horizontal, 20)
+        .padding(.bottom, 8)
+    }
+
+    private var failedUploadsStrip: some View {
+        HStack(spacing: 10) {
+            Image(systemName: "arrow.up.circle.badge.exclamationmark").foregroundStyle(.orange)
+            Text("\(model.failedUploads.count) upload(s) failed.").font(.caption.weight(.medium))
+            Spacer()
+            Button("View & Retry") { model.selectedSection = .uploads }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 8)
+        .background(Color.orange.opacity(0.1), in: RoundedRectangle(cornerRadius: 8))
+        .padding(.horizontal, 20)
+        .padding(.bottom, 8)
+    }
+
+    private func namePromptSheet(
+        title: String,
+        subtitle: String,
+        placeholder: String,
+        text: Binding<String>,
+        confirmLabel: String,
+        onConfirm: @escaping () -> Void
+    ) -> some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Text(title).font(.headline)
+            Text(subtitle).font(.caption).foregroundStyle(.secondary)
+            TextField(placeholder, text: text)
+                .textFieldStyle(.roundedBorder)
+                .onSubmit(onConfirm)
+            HStack {
+                Spacer()
+                Button("Cancel") {
+                    isShowingNewFolderSheet = false
+                    folderToRename = nil
+                    fileToRename = nil
+                }
+                .buttonStyle(.bordered)
+                Button(confirmLabel, action: onConfirm)
+                    .buttonStyle(.borderedProminent)
+                    .disabled(text.wrappedValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            }
+        }
+        .padding(20)
+        .frame(width: 380)
+    }
+
+    private var moveFilesSheet: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Text("Move \(filesToMove.count) file(s)").font(.headline)
+            Text("Choose a destination virtual folder in \(model.storageDestination?.title ?? "Saved Messages").")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+
+            List {
+                Button {
+                    model.moveFiles(filesToMove, toFolderID: nil)
+                    isShowingMoveSheet = false
+                } label: {
+                    Label("Root (\(model.storageDestination?.title ?? "Saved Messages"))", systemImage: "house")
+                }
+                .buttonStyle(.plain)
+
+                ForEach(model.allFoldersInDestination) { folder in
+                    Button {
+                        model.moveFiles(filesToMove, toFolderID: folder.id)
+                        isShowingMoveSheet = false
+                    } label: {
+                        Label(folder.name, systemImage: "folder")
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+            .frame(height: 220)
+
+            HStack {
+                Spacer()
+                Button("Cancel") { isShowingMoveSheet = false }
+                    .buttonStyle(.bordered)
+            }
+        }
+        .padding(20)
+        .frame(width: 380)
+    }
+
+    // MARK: - Helpers
+
+    private func beginRenameFile(_ file: DriveFile) {
+        renameFileText = file.effectiveName
+        fileToRename = file
+    }
+
+    private func beginMoveFiles(_ targets: [DriveFile]) {
+        filesToMove = targets
+        isShowingMoveSheet = true
+    }
+
+    private func beginDeleteFiles(_ targets: [DriveFile]) {
+        filesToDelete = targets
+        isShowingDeleteConfirmation = true
+    }
+
+    private func handleExternalFileDrop(providers: [NSItemProvider]) -> Bool {
         guard model.isConnected else { return false }
         let fileProviders = providers.filter { $0.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier) }
         guard !fileProviders.isEmpty else { return false }
@@ -275,6 +769,19 @@ struct FileBrowserView: View {
             }
             if !urls.isEmpty {
                 model.enqueueUploads(urls)
+            }
+        }
+        return true
+    }
+
+    private func handleInternalFileDrop(providers: [NSItemProvider], targetFolderID: UUID?) -> Bool {
+        guard let provider = providers.first else { return false }
+        provider.loadObject(ofClass: NSString.self) { item, _ in
+            guard let str = item as? String, let msgID = Int64(str) else { return }
+            Task { @MainActor in
+                if let file = model.files.first(where: { $0.telegramMessageID == msgID }) {
+                    model.moveFiles([file], toFolderID: targetFolderID)
+                }
             }
         }
         return true

@@ -56,11 +56,27 @@ final class TestStorageTransport: TelegramStorageTransport {
     var nextFileID: Int = 500
     var cancelledTempMessageIDs: [Int64] = []
     var cancelledDownloadFileIDs: [Int] = []
+    var deletedRemoteCalls: [(chatID: Int64, messageIDs: [Int64])] = []
+    var privateChannels: [StorageDestination] = []
     var sendDocumentError: Swift.Error?
     var downloadSnapshotProvider: ((Int) -> TelegramFileSnapshot)?
 
     func resolveSavedMessagesChat() async throws -> StorageDestination {
         StorageDestination(chatID: savedMessagesChatID, title: "Saved Messages", kind: .savedMessages, isDefault: true)
+    }
+
+    func listPrivateChannels() async throws -> [StorageDestination] {
+        privateChannels
+    }
+
+    func createPrivateStorageChannel(title: String, description: String) async throws -> StorageDestination {
+        let created = StorageDestination(chatID: Int64(-100_000 - privateChannels.count), title: title, kind: .privateChannel, isDefault: false)
+        privateChannels.append(created)
+        return created
+    }
+
+    func deleteRemoteMessages(chatID: Int64, messageIDs: [Int64]) async throws {
+        deletedRemoteCalls.append((chatID, messageIDs))
     }
 
     func getChatHistory(chatID: Int64, fromMessageID: Int64, limit: Int) async throws -> (messages: [TelegramStorageMessage], oldestRawMessageID: Int64?, rawCount: Int) {
@@ -370,10 +386,10 @@ struct TeleDriveVerificationRunner {
 
         await run("Phase 2 | SQLiteDatabase: migrations are idempotent and transactions roll back on error") {
             let db = try StorageDatabase(path: ":memory:")
-            try assertEqual(try db.schemaVersion(), 1)
+            try assertEqual(try db.schemaVersion(), 2)
             // Running migrations again is a no-op.
             try db.sqlite.migrate(StorageDatabase.migrations)
-            try assertEqual(try db.schemaVersion(), 1)
+            try assertEqual(try db.schemaVersion(), 2)
 
             // Verify transaction rollback leaves table untouched.
             do {
@@ -628,6 +644,233 @@ struct TeleDriveVerificationRunner {
             await engine.cancelDownload(id: cancelTask.id)
             try assertEqual(engine.tasks.first(where: { $0.id == cancelTask.id })?.status, .cancelled)
             try assertTrue(transport.cancelledDownloadFileIDs.contains(503))
+        }
+
+        // ============================================================
+        // MARK: - Phase 3 Tests (Folders, Search/Sort/Filter, Multi-Channel, Preview, Migrations)
+        // ============================================================
+
+        await run("Phase 3 | Database Migration v1 -> v2 preserves existing Phase 1/2 data") {
+            let sqlite = try SQLiteDatabase(path: ":memory:")
+            try sqlite.migrate([StorageDatabase.migrations[0]])
+            try assertEqual(try sqlite.currentSchemaVersion(), 1)
+
+            // Seed a v1 file row.
+            try sqlite.execute(
+                """
+                INSERT INTO files (chat_id, telegram_message_id, telegram_file_id, remote_file_id, remote_unique_id, name, size, mime_type, modified_at, is_duplicate)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+                """,
+                bindings: [.integer(42), .integer(101), .integer(1), .text("r1"), .text("u1"), .text("legacy.pdf"), .integer(2048), .text("application/pdf"), .real(1_700_000_000), .integer(0)]
+            )
+
+            // Apply migration v2 on top of v1 database.
+            try sqlite.migrate(StorageDatabase.migrations)
+            try assertEqual(try sqlite.currentSchemaVersion(), 2)
+
+            let rows = try sqlite.query("SELECT name, display_name, folder_id FROM files WHERE telegram_message_id = 101;")
+            try assertEqual(rows.count, 1)
+            try assertEqual(rows.first?.string("name"), "legacy.pdf")
+            try assertTrue(rows.first?.string("display_name") == nil)
+            try assertTrue(rows.first?.string("folder_id") == nil)
+        }
+
+        await run("Phase 3 | Virtual Folders: nested hierarchy, breadcrumbs, rename, and safe delete reparenting") {
+            let db = try StorageDatabase(path: ":memory:")
+            let work = try db.createFolder(chatID: 42, name: "Work")
+            let projects = try db.createFolder(chatID: 42, name: "Projects", parentID: work.id)
+            let specs = try db.createFolder(chatID: 42, name: "Specs", parentID: projects.id)
+
+            let crumbs = try db.breadcrumbs(for: specs.id, chatID: 42)
+            try assertEqual(crumbs.map(\.name), ["Work", "Projects", "Specs"])
+
+            try db.renameFolder(id: projects.id, newName: "Active Projects")
+            let updatedCrumbs = try db.breadcrumbs(for: specs.id, chatID: 42)
+            try assertEqual(updatedCrumbs.map(\.name), ["Work", "Active Projects", "Specs"])
+
+            // Put a file inside `projects`, then delete `projects` -> file and `specs` move up to `work`.
+            let file = DriveFile(id: 501, chatID: 42, telegramMessageID: 501, telegramFileID: 50, name: "plan.pdf", folderID: projects.id, size: 1000, mimeType: "application/pdf", modifiedAt: Foundation.Date())
+            try db.upsertFiles([file])
+            try db.deleteFolder(id: projects.id)
+
+            let fetchedFile = try db.fetchFiles(chatID: 42).first
+            try assertEqual(fetchedFile?.folderID, work.id)
+            let childFoldersOfWork = try db.fetchFolders(chatID: 42, parentID: work.id)
+            try assertEqual(childFoldersOfWork.map(\.name), ["Specs"])
+        }
+
+        await run("Phase 3 | File local rename and bulk move preserve Telegram original filename across full sync") {
+            let db = try StorageDatabase(path: ":memory:")
+            let transport = TestStorageTransport()
+            let index = TelegramStorageIndex(transport: transport, database: db)
+            let fm = FileManagerService(transport: transport, database: db, storageIndex: index)
+
+            let folder = try fm.createFolder(chatID: 42, name: "Invoices")
+            let f1 = DriveFile(id: 1, chatID: 42, telegramMessageID: 1, telegramFileID: 11, name: "IMG_001.pdf", size: 500, mimeType: "application/pdf", modifiedAt: Foundation.Date())
+            let f2 = DriveFile(id: 2, chatID: 42, telegramMessageID: 2, telegramFileID: 12, name: "IMG_002.pdf", size: 600, mimeType: "application/pdf", modifiedAt: Foundation.Date())
+            try db.upsertFiles([f1, f2])
+
+            try fm.renameFileLocally(chatID: 42, messageID: 1, displayName: "January Invoice.pdf")
+            try fm.moveFiles(chatID: 42, messageIDs: [1, 2], toFolderID: folder.id)
+
+            // Simulate full Telegram reconcile sync (Telegram still reports original filename `IMG_001.pdf`).
+            try db.replaceAllFiles(for: 42, with: [f1, f2])
+            let afterSync = try db.fetchFiles(chatID: 42)
+            let renamed = afterSync.first(where: { $0.telegramMessageID == 1 })
+            try assertEqual(renamed?.name, "IMG_001.pdf")
+            try assertEqual(renamed?.effectiveName, "January Invoice.pdf")
+            try assertEqual(renamed?.folderID, folder.id)
+            try assertEqual(afterSync.first(where: { $0.telegramMessageID == 2 })?.folderID, folder.id)
+        }
+
+        await run("Phase 3 | FileQueryEngine: search, extension/type/size/date filters, sorting, and folder/channel scopes") {
+            let db = try StorageDatabase(path: ":memory:")
+            let queryEngine = FileQueryEngine(database: db)
+            let folderA = try db.createFolder(chatID: 42, name: "FolderA")
+            let now = Foundation.Date()
+            let oldDate = now.addingTimeInterval(-30 * 86_400)
+
+            try db.upsertFiles([
+                DriveFile(id: 1, chatID: 42, telegramMessageID: 1, telegramFileID: 1, remoteUniqueID: "u1", name: "alpha.pdf", folderID: folderA.id, size: 10_000, mimeType: "application/pdf", modifiedAt: now),
+                DriveFile(id: 2, chatID: 42, telegramMessageID: 2, telegramFileID: 2, remoteUniqueID: "u2", name: "zeta.mp4", folderID: nil, size: 80 * 1024 * 1024, mimeType: "video/mp4", modifiedAt: oldDate),
+                DriveFile(id: 3, chatID: 99, telegramMessageID: 3, telegramFileID: 3, remoteUniqueID: "u3", name: "beta.png", folderID: nil, size: 2_000, mimeType: "image/png", modifiedAt: now)
+            ])
+
+            // Folder scope only returns alpha.pdf.
+            let inFolder = try queryEngine.execute(FileSearchQuery(scope: .currentFolder(chatID: 42, folderID: folderA.id)))
+            try assertEqual(inFolder.map(\.name), ["alpha.pdf"])
+
+            // All destinations search by extension.
+            let pngs = try queryEngine.execute(FileSearchQuery(extensionFilter: "png", scope: .allDestinations))
+            try assertEqual(pngs.map(\.name), ["beta.png"])
+
+            // Large files quick filter (>50 MB).
+            let large = try queryEngine.execute(FileSearchQuery(quickFilter: .largeFiles(minBytes: 50 * 1024 * 1024), scope: .allDestinations))
+            try assertEqual(large.map(\.name), ["zeta.mp4"])
+
+            // Recent files quick filter (last 7 days).
+            let recent = try queryEngine.execute(FileSearchQuery(quickFilter: .recent(days: 7), sort: .nameAscending, scope: .allDestinations), referenceDate: now)
+            try assertEqual(recent.map(\.name), ["alpha.pdf", "beta.png"])
+
+            // Size descending sort across all destinations.
+            let bySize = try queryEngine.execute(FileSearchQuery(sort: .sizeDescending, scope: .allDestinations))
+            try assertEqual(bySize.map(\.name), ["zeta.mp4", "alpha.pdf", "beta.png"])
+        }
+
+        await run("Phase 3 | Multi-channel isolation, independent checkpoints, and safe local removal") {
+            let db = try StorageDatabase(path: ":memory:")
+            let transport = TestStorageTransport()
+            let index = TelegramStorageIndex(transport: transport, database: db)
+            let fm = FileManagerService(transport: transport, database: db, storageIndex: index)
+
+            let saved = try await index.ensureDefaultDestination()
+            let vault = try await fm.createPrivateChannel(title: "Private Vault")
+            try assertEqual(index.destinations.count, 2)
+
+            try db.upsertFiles([
+                DriveFile(id: 1, chatID: saved.chatID, telegramMessageID: 1, telegramFileID: 1, name: "saved.txt", size: 100, mimeType: "text/plain", modifiedAt: Foundation.Date()),
+                DriveFile(id: 2, chatID: vault.chatID, telegramMessageID: 2, telegramFileID: 2, name: "vault.pdf", size: 200, mimeType: "application/pdf", modifiedAt: Foundation.Date())
+            ])
+            try db.saveSyncCheckpoint(SyncCheckpoint(chatID: saved.chatID, newestMessageID: 1, oldestMessageID: 1, hasReachedBeginning: true))
+            try db.saveSyncCheckpoint(SyncCheckpoint(chatID: vault.chatID, newestMessageID: 2, oldestMessageID: 2, hasReachedBeginning: true))
+
+            // Cannot remove Saved Messages.
+            try assertThrows(TeleDriveError.cannotRemoveSavedMessages) {
+                try fm.removeDestination(chatID: saved.chatID)
+            }
+
+            // Removing Private Vault removes local cache/checkpoint ONLY and NEVER calls deleteRemoteMessages.
+            try fm.removeDestination(chatID: vault.chatID)
+            try assertTrue(transport.deletedRemoteCalls.isEmpty)
+            try assertEqual(try db.fetchFiles(chatID: vault.chatID).count, 0)
+            try assertTrue(try db.fetchSyncCheckpoint(chatID: vault.chatID) == nil)
+            // Saved Messages remains untouched.
+            try assertEqual(try db.fetchFiles(chatID: saved.chatID).count, 1)
+            try assertEqual(try db.fetchSyncCheckpoint(chatID: saved.chatID)?.newestMessageID, 1)
+        }
+
+        await run("Phase 3 | Orphan metadata recovery repairs broken folder references and cycles") {
+            let db = try StorageDatabase(path: ":memory:")
+            let missingFolderID = UUID()
+            let f = DriveFile(id: 10, chatID: 42, telegramMessageID: 10, telegramFileID: 1, name: "orphan.txt", folderID: missingFolderID, size: 50, mimeType: "text/plain", modifiedAt: Foundation.Date())
+            try db.upsertFiles([f])
+
+            // Insert cyclic folders A -> B -> A directly.
+            let idA = UUID().uuidString
+            let idB = UUID().uuidString
+            try db.sqlite.execute(
+                "INSERT INTO folders (id, chat_id, parent_id, name, created_at, updated_at) VALUES (?, 42, ?, 'A', 1, 1);",
+                bindings: [.text(idA), .text(idB)]
+            )
+            try db.sqlite.execute(
+                "INSERT INTO folders (id, chat_id, parent_id, name, created_at, updated_at) VALUES (?, 42, ?, 'B', 1, 1);",
+                bindings: [.text(idB), .text(idA)]
+            )
+
+            let repaired = try db.recoverOrphanedMetadata(chatID: 42)
+            try assertTrue(repaired >= 2)
+            try assertTrue(try db.fetchFiles(chatID: 42).first?.folderID == nil)
+            let folders = try db.fetchFolders(chatID: 42, allInChat: true)
+            try assertTrue(folders.allSatisfy { $0.parentID == nil })
+        }
+
+        await run("Phase 3 | Remote deletion enforces explicit confirmation and deletes from Telegram + SQLite") {
+            let db = try StorageDatabase(path: ":memory:")
+            let transport = TestStorageTransport()
+            let index = TelegramStorageIndex(transport: transport, database: db)
+            let fm = FileManagerService(transport: transport, database: db, storageIndex: index)
+
+            try db.upsertFiles([
+                DriveFile(id: 55, chatID: 42, telegramMessageID: 55, telegramFileID: 5, name: "secret.pdf", size: 500, mimeType: "application/pdf", modifiedAt: Foundation.Date())
+            ])
+
+            // Unconfirmed call MUST fail without touching Telegram.
+            try await assertThrowsAsync(TeleDriveError.deletionConfirmationRequired) {
+                try await fm.deleteRemoteFiles(chatID: 42, messageIDs: [55], confirmed: false)
+            }
+            try assertTrue(transport.deletedRemoteCalls.isEmpty)
+            try assertEqual(try db.fetchFiles(chatID: 42).count, 1)
+
+            // Confirmed call deletes from Telegram and SQLite.
+            try await fm.deleteRemoteFiles(chatID: 42, messageIDs: [55], confirmed: true)
+            try assertEqual(transport.deletedRemoteCalls.count, 1)
+            try assertEqual(transport.deletedRemoteCalls.first?.messageIDs, [55])
+            try assertEqual(try db.fetchFiles(chatID: 42).count, 0)
+        }
+
+        await run("Phase 3 | PreviewCacheManager blocks oversized auto-downloads and caches eligible files") {
+            let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("TDPreview-\(UUID().uuidString)", isDirectory: true)
+            try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+            defer { try? FileManager.default.removeItem(at: tempDir) }
+
+            let tdSource = tempDir.appendingPathComponent("td-small.pdf")
+            try Data("%PDF-1.4 sample".utf8).write(to: tdSource)
+
+            let transport = TestStorageTransport()
+            transport.downloadSnapshotProvider = { fileID in
+                TelegramFileSnapshot(
+                    fileID: fileID, size: 15, expectedSize: 15, localPath: tdSource.path,
+                    isDownloadingActive: false, isDownloadingCompleted: true, downloadedSize: 15,
+                    remoteID: "r", remoteUniqueID: "u", isUploadingActive: false, isUploadingCompleted: true, uploadedSize: 15
+                )
+            }
+
+            let cache = PreviewCacheManager(
+                transport: transport,
+                cacheDirectoryURL: tempDir.appendingPathComponent("Cache"),
+                maxAutoPreviewBytes: 1024
+            )
+
+            let huge = DriveFile(id: 1, chatID: 42, telegramMessageID: 1, telegramFileID: 1, name: "movie.mkv", size: 5000, mimeType: "video/x-matroska", modifiedAt: Foundation.Date())
+            try await assertThrowsAsync(TeleDriveError.previewFileTooLarge(fileName: "movie.mkv", size: 5000, limit: 1024)) {
+                _ = try await cache.preparePreviewURL(for: huge)
+            }
+
+            let small = DriveFile(id: 2, chatID: 42, telegramMessageID: 2, telegramFileID: 2, name: "doc.pdf", size: 15, mimeType: "application/pdf", modifiedAt: Foundation.Date())
+            let previewURL = try await cache.preparePreviewURL(for: small)
+            try assertEqual(previewURL.lastPathComponent, "doc.pdf")
+            try assertTrue(FileManager.default.fileExists(atPath: previewURL.path))
+            try assertEqual(cache.existingCachedURL(for: small), previewURL)
         }
 
         print("\nResults: \(passed) passed, \(failed) failed")

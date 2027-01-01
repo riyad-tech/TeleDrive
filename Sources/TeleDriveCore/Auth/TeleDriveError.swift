@@ -21,6 +21,11 @@ public enum TeleDriveError: LocalizedError, Equatable, Sendable {
     case remoteFileUnavailable(String)
     case rateLimited(retryAfterSeconds: Int)
     case transferCancelled
+    case invalidFolderName
+    case folderNotFound
+    case deletionConfirmationRequired
+    case cannotRemoveSavedMessages
+    case previewFileTooLarge(fileName: String, size: Int64, limit: Int64)
     case databaseError(String)
     case tdlibError(code: Int, message: String)
     case storageDirectoryFailed(String)
@@ -67,6 +72,18 @@ public enum TeleDriveError: LocalizedError, Equatable, Sendable {
             return "Telegram rate limit reached. Retrying automatically in \(seconds) seconds."
         case .transferCancelled:
             return "Transfer was cancelled."
+        case .invalidFolderName:
+            return "Folder name cannot be empty."
+        case .folderNotFound:
+            return "The selected folder could not be found."
+        case .deletionConfirmationRequired:
+            return "Explicit user confirmation is required before deleting files from Telegram."
+        case .cannotRemoveSavedMessages:
+            return "Saved Messages is the default storage destination and cannot be removed."
+        case .previewFileTooLarge(let fileName, let size, let limit):
+            let formattedSize = ByteCountFormatter.string(fromByteCount: size, countStyle: .file)
+            let formattedLimit = ByteCountFormatter.string(fromByteCount: limit, countStyle: .file)
+            return "\(fileName) (\(formattedSize)) exceeds the \(formattedLimit) automatic Quick Look cache limit. Download it first to preview."
         case .databaseError(let message):
             return "Local database error: \(message)"
         case .tdlibError(let code, let message):

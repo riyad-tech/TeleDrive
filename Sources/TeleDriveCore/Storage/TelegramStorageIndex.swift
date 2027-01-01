@@ -5,6 +5,7 @@ import Foundation
 @MainActor
 public final class TelegramStorageIndex: ObservableObject {
     @Published public private(set) var destination: StorageDestination?
+    @Published public private(set) var destinations: [StorageDestination] = []
     @Published public private(set) var files: [DriveFile] = []
     @Published public private(set) var isSyncing = false
     @Published public private(set) var lastSyncedAt: Date?
@@ -22,12 +23,50 @@ public final class TelegramStorageIndex: ObservableObject {
     }
 
     public func loadCachedState() {
-        destination = try? database.fetchDefaultDestination()
+        destinations = (try? database.fetchAllDestinations()) ?? []
+        destination = (try? database.fetchDefaultDestination()) ?? destinations.first
         if let dest = destination {
             files = (try? database.fetchFiles(chatID: dest.chatID)) ?? []
             lastSyncedAt = (try? database.fetchSyncCheckpoint(chatID: dest.chatID))?.lastSyncedAt
         } else {
             files = (try? database.fetchFiles()) ?? []
+        }
+    }
+
+    public func selectDestination(_ newDestination: StorageDestination) throws {
+        try database.upsertDestination(
+            StorageDestination(
+                chatID: newDestination.chatID,
+                title: newDestination.title,
+                kind: newDestination.kind,
+                isDefault: true
+            )
+        )
+        loadCachedState()
+    }
+
+    public func addDestination(_ newDestination: StorageDestination, makeActive: Bool = false) throws {
+        try database.upsertDestination(
+            StorageDestination(
+                chatID: newDestination.chatID,
+                title: newDestination.title,
+                kind: newDestination.kind,
+                isDefault: makeActive
+            )
+        )
+        loadCachedState()
+    }
+
+    /// Removes a destination from local TeleDrive metadata ONLY. Never deletes remote Telegram messages.
+    public func removeDestination(chatID: Int64) throws {
+        if let target = destinations.first(where: { $0.chatID == chatID }), target.kind == .savedMessages {
+            throw TeleDriveError.cannotRemoveSavedMessages
+        }
+        try database.removeDestination(chatID: chatID)
+        loadCachedState()
+        if let first = destinations.first, destination == nil {
+            try database.setDefaultDestination(chatID: first.chatID)
+            loadCachedState()
         }
     }
 
@@ -97,13 +136,13 @@ public final class TelegramStorageIndex: ObservableObject {
         }
         let resolved = try await transport.resolveSavedMessagesChat()
         try database.upsertDestination(resolved)
-        destination = resolved
+        loadCachedState()
         return resolved
     }
 
     /// Performs incremental sync if an initial sync has already completed, or resumes/starts paginated initial sync.
     @discardableResult
-    public func sync(pageSize: Int = 50, fullReconcile: Bool = false) async throws -> [DriveFile] {
+    public func sync(chatID explicitChatID: Int64? = nil, pageSize: Int = 50, fullReconcile: Bool = false) async throws -> [DriveFile] {
         guard transport.isReady else { throw TeleDriveError.notConnected }
         guard !isSyncing else { return files }
 
@@ -112,7 +151,13 @@ public final class TelegramStorageIndex: ObservableObject {
         defer { isSyncing = false }
 
         do {
-            let dest = try await ensureDefaultDestination()
+            let dest: StorageDestination
+            if let explicitChatID, let found = destinations.first(where: { $0.chatID == explicitChatID }) {
+                dest = found
+            } else {
+                dest = try await ensureDefaultDestination()
+            }
+
             if fullReconcile {
                 try await performFullReconcileSync(chatID: dest.chatID, pageSize: pageSize)
             } else if let checkpoint = try database.fetchSyncCheckpoint(chatID: dest.chatID),
@@ -123,9 +168,12 @@ public final class TelegramStorageIndex: ObservableObject {
                 try await performPaginatedBackfillSync(chatID: dest.chatID, pageSize: pageSize)
             }
 
+            _ = try? database.recoverOrphanedMetadata(chatID: dest.chatID)
             let updated = try database.fetchFiles(chatID: dest.chatID)
-            files = updated
-            lastSyncedAt = Date()
+            if destination?.chatID == dest.chatID {
+                files = updated
+                lastSyncedAt = Date()
+            }
             try? database.recordOperation(
                 OperationHistoryEntry(
                     kind: .sync,
@@ -262,6 +310,7 @@ public final class TelegramStorageIndex: ObservableObject {
 
     public func resetLocalIndex() {
         destination = nil
+        destinations = []
         files = []
         lastSyncedAt = nil
         lastError = nil

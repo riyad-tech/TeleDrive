@@ -3,22 +3,32 @@ import TeleDriveCore
 
 struct RootView: View {
     @EnvironmentObject private var model: AppModel
+    @State private var destinationToRemove: StorageDestination?
 
     var body: some View {
         NavigationSplitView {
             sidebar
-                .navigationSplitViewColumnWidth(min: 200, ideal: 230)
+                .navigationSplitViewColumnWidth(min: 210, ideal: 240)
         } detail: {
             detailContent
         }
         .toolbar {
             ToolbarItemGroup(placement: .primaryAction) {
                 Button {
+                    model.isShowingInspector.toggle()
+                } label: {
+                    Label("Inspector", systemImage: "sidebar.right")
+                }
+                .keyboardShortcut("i", modifiers: [.command])
+                .help("Toggle File Inspector (⌘I)")
+
+                Button {
                     Task { await model.refreshFiles(fullReconcile: true) }
                 } label: {
                     Label("Sync", systemImage: "arrow.clockwise")
                 }
-                .help("Synchronize storage with Telegram")
+                .keyboardShortcut("r", modifiers: [.command])
+                .help("Synchronize storage with Telegram (⌘R)")
                 .disabled(!model.isConnected || model.isSyncing)
 
                 Button {
@@ -36,12 +46,34 @@ struct RootView: View {
                 .environmentObject(model)
                 .frame(width: 480, height: 540)
         }
+        .sheet(isPresented: $model.isShowingDestinationSheet) {
+            DestinationSheetView()
+                .environmentObject(model)
+        }
+        .confirmationDialog(
+            "Remove storage destination from TeleDrive?",
+            isPresented: Binding(
+                get: { destinationToRemove != nil },
+                set: { if !$0 { destinationToRemove = nil } }
+            ),
+            titleVisibility: .visible
+        ) {
+            if let dest = destinationToRemove {
+                Button("Remove \"\(dest.title)\"", role: .destructive) {
+                    model.removeDestination(dest)
+                    destinationToRemove = nil
+                }
+            }
+            Button("Cancel", role: .cancel) { destinationToRemove = nil }
+        } message: {
+            Text("This removes the channel and its local cache from TeleDrive only. Your messages and files in Telegram will NOT be deleted.")
+        }
     }
 
     @ViewBuilder
     private var detailContent: some View {
         switch model.selectedSection {
-        case .allFiles, .recent:
+        case .allFiles, .recent, .largeFiles, .duplicates:
             FileBrowserView()
         case .uploads:
             UploadsQueueView()
@@ -73,13 +105,13 @@ struct RootView: View {
     }
 
     private var sidebar: some View {
-        VStack(alignment: .leading, spacing: 18) {
+        VStack(alignment: .leading, spacing: 14) {
             HStack(spacing: 10) {
                 Image(systemName: "paperplane.fill")
-                    .font(.system(size: 20, weight: .semibold))
+                    .font(.system(size: 19, weight: .semibold))
                     .foregroundStyle(.white)
-                    .frame(width: 36, height: 36)
-                    .background(Color.accentColor, in: RoundedRectangle(cornerRadius: 10))
+                    .frame(width: 34, height: 34)
+                    .background(Color.accentColor, in: RoundedRectangle(cornerRadius: 9))
                 VStack(alignment: .leading, spacing: 1) {
                     Text("TeleDrive").font(.headline)
                     Text(model.storageDestination?.title ?? "Saved Messages")
@@ -88,71 +120,134 @@ struct RootView: View {
                         .lineLimit(1)
                 }
             }
-            .padding(.top, 8)
+            .padding(.top, 6)
 
-            VStack(alignment: .leading, spacing: 4) {
-                Text("STORAGE")
-                    .font(.caption2.weight(.semibold))
-                    .foregroundStyle(.tertiary)
-                    .padding(.leading, 10)
+            ScrollView {
+                VStack(alignment: .leading, spacing: 14) {
+                    // Library / Smart Views
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text("LIBRARY")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(.tertiary)
+                            .padding(.leading, 10)
 
-                ForEach(DriveSection.allCases) { section in
-                    let count = badgeCount(for: section)
-                    Button {
-                        model.selectedSection = section
-                    } label: {
-                        HStack {
-                            Label(section.rawValue, systemImage: section.icon)
-                            Spacer()
-                            if count > 0 {
-                                Text("\(count)")
-                                    .font(.caption2.monospacedDigit().weight(.semibold))
-                                    .padding(.horizontal, 6)
-                                    .padding(.vertical, 2)
-                                    .background(Color.accentColor.opacity(0.18), in: Capsule())
+                        ForEach(DriveSection.allCases) { section in
+                            let count = badgeCount(for: section)
+                            Button {
+                                model.selectedSection = section
+                            } label: {
+                                HStack {
+                                    Label(section.rawValue, systemImage: section.icon)
+                                    Spacer()
+                                    if count > 0 {
+                                        Text("\(count)")
+                                            .font(.caption2.monospacedDigit().weight(.semibold))
+                                            .padding(.horizontal, 6)
+                                            .padding(.vertical, 2)
+                                            .background(Color.accentColor.opacity(0.18), in: Capsule())
+                                    }
+                                }
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .padding(.vertical, 6)
+                                .padding(.horizontal, 10)
+                                .background(
+                                    model.selectedSection == section ? Color.accentColor.opacity(0.13) : .clear,
+                                    in: RoundedRectangle(cornerRadius: 8)
+                                )
+                                .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                            .foregroundStyle(model.selectedSection == section ? Color.accentColor : .primary)
+                        }
+                    }
+
+                    // Multi-Channel Storage Destinations
+                    if model.isConnected {
+                        VStack(alignment: .leading, spacing: 4) {
+                            HStack {
+                                Text("DESTINATIONS")
+                                    .font(.caption2.weight(.semibold))
+                                    .foregroundStyle(.tertiary)
+                                Spacer()
+                                Button {
+                                    model.isShowingDestinationSheet = true
+                                } label: {
+                                    Image(systemName: "plus.circle")
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                }
+                                .buttonStyle(.plain)
+                                .help("Add or create private storage channel")
+                            }
+                            .padding(.horizontal, 10)
+
+                            ForEach(model.destinations) { dest in
+                                let isActive = model.storageDestination?.chatID == dest.chatID
+                                Button {
+                                    model.switchDestination(dest)
+                                } label: {
+                                    HStack(spacing: 8) {
+                                        Image(systemName: dest.kind == .savedMessages ? "bookmark.fill" : "lock.shield.fill")
+                                            .font(.caption)
+                                        Text(dest.title).lineLimit(1)
+                                        Spacer()
+                                        if isActive {
+                                            Circle().fill(Color.accentColor).frame(width: 6, height: 6)
+                                        }
+                                    }
+                                    .font(.callout)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                    .padding(.vertical, 6)
+                                    .padding(.horizontal, 10)
+                                    .background(
+                                        isActive ? Color.accentColor.opacity(0.1) : .clear,
+                                        in: RoundedRectangle(cornerRadius: 8)
+                                    )
+                                    .contentShape(Rectangle())
+                                }
+                                .buttonStyle(.plain)
+                                .contextMenu {
+                                    Button("Sync Destination") {
+                                        model.switchDestination(dest)
+                                        Task { await model.refreshFiles(fullReconcile: true) }
+                                    }
+                                    if dest.kind != .savedMessages {
+                                        Divider()
+                                        Button("Remove from TeleDrive…", role: .destructive) {
+                                            destinationToRemove = dest
+                                        }
+                                    }
+                                }
                             }
                         }
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .padding(.vertical, 7)
-                        .padding(.horizontal, 10)
-                        .background(
-                            model.selectedSection == section ? Color.accentColor.opacity(0.13) : .clear,
-                            in: RoundedRectangle(cornerRadius: 8)
-                        )
-                        .contentShape(Rectangle())
+
+                        // Overview
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text("OVERVIEW")
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(.tertiary)
+                                .padding(.leading, 10)
+                            VStack(alignment: .leading, spacing: 4) {
+                                HStack {
+                                    Text("Indexed files").foregroundStyle(.secondary)
+                                    Spacer()
+                                    Text("\(model.files.count)").monospacedDigit()
+                                }
+                                HStack {
+                                    Text("Total size").foregroundStyle(.secondary)
+                                    Spacer()
+                                    Text(model.formattedTotalStoredSize).monospacedDigit()
+                                }
+                            }
+                            .font(.caption)
+                            .padding(10)
+                            .background(Color(nsColor: .controlBackgroundColor).opacity(0.6), in: RoundedRectangle(cornerRadius: 8))
+                        }
                     }
-                    .buttonStyle(.plain)
-                    .foregroundStyle(model.selectedSection == section ? Color.accentColor : .primary)
                 }
             }
 
-            if model.isConnected {
-                VStack(alignment: .leading, spacing: 4) {
-                    Text("OVERVIEW")
-                        .font(.caption2.weight(.semibold))
-                        .foregroundStyle(.tertiary)
-                        .padding(.leading, 10)
-                    VStack(alignment: .leading, spacing: 4) {
-                        HStack {
-                            Text("Indexed files").foregroundStyle(.secondary)
-                            Spacer()
-                            Text("\(model.files.count)").monospacedDigit()
-                        }
-                        HStack {
-                            Text("Total size").foregroundStyle(.secondary)
-                            Spacer()
-                            Text(model.formattedTotalStoredSize).monospacedDigit()
-                        }
-                    }
-                    .font(.caption)
-                    .padding(10)
-                    .background(Color(nsColor: .controlBackgroundColor).opacity(0.6), in: RoundedRectangle(cornerRadius: 8))
-                }
-            }
-
-            Spacer()
-
-            VStack(alignment: .leading, spacing: 10) {
+            VStack(alignment: .leading, spacing: 8) {
                 HStack(spacing: 8) {
                     Circle().fill(connectionIndicatorColor).frame(width: 8, height: 8)
                     VStack(alignment: .leading, spacing: 1) {

@@ -203,9 +203,12 @@ public protocol TelegramStorageTransport: AnyObject {
     var storageEventPublisher: AnyPublisher<TelegramStorageEvent, Never> { get }
 
     func resolveSavedMessagesChat() async throws -> StorageDestination
+    func listPrivateChannels() async throws -> [StorageDestination]
+    func createPrivateStorageChannel(title: String, description: String) async throws -> StorageDestination
     func getChatHistory(chatID: Int64, fromMessageID: Int64, limit: Int) async throws -> (messages: [TelegramStorageMessage], oldestRawMessageID: Int64?, rawCount: Int)
     func sendDocument(chatID: Int64, localFileURL: URL, caption: String?) async throws -> TelegramSentMessageHandle
     func cancelMessageSend(chatID: Int64, temporaryMessageID: Int64) async throws
+    func deleteRemoteMessages(chatID: Int64, messageIDs: [Int64]) async throws
     func downloadFile(fileID: Int, priority: Int) async throws -> TelegramFileSnapshot
     func cancelDownloadFile(fileID: Int) async throws
     func getFile(fileID: Int) async throws -> TelegramFileSnapshot
