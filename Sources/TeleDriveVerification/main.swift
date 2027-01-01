@@ -1427,6 +1427,119 @@ struct TeleDriveVerificationRunner {
             try assertTrue(weakDB == nil, "StorageDatabase leaked")
         }
 
+        // ============================================================
+        // MARK: - v1.0.0 Auto-Update System Tests
+        // ============================================================
+
+        await run("v1.0.0 | SemanticVersion: parses and compares prerelease and stable versions") {
+            let rc1 = SemanticVersion(parsing: "1.0.0-rc1")!
+            let stable = SemanticVersion(parsing: "1.0.0")!
+            let patch = SemanticVersion(parsing: "v1.0.1")!
+            let minor = SemanticVersion(parsing: "1.1.0")!
+            try assertTrue(rc1 < stable)
+            try assertTrue(stable < patch)
+            try assertTrue(patch < minor)
+            try assertTrue(SemanticVersion(parsing: "invalid") == nil)
+        }
+
+        await run("v1.0.0 | AppcastParser: parses Sparkle 2 XML feed with SHA-256 and minimumSystemVersion") {
+            let xml = """
+            <?xml version="1.0" encoding="utf-8"?>
+            <rss version="2.0" xmlns:sparkle="http://www.andymatuschak.org/xml-namespaces/sparkle" xmlns:teledrive="https://teledrive.local/ns">
+              <channel>
+                <title>TeleDrive Updates</title>
+                <item>
+                  <title>TeleDrive 1.1.0</title>
+                  <pubDate>Thu, 01 Jan 2027 16:00:00 +0000</pubDate>
+                  <sparkle:minimumSystemVersion>14.0</sparkle:minimumSystemVersion>
+                  <description>Universal Binary and reliability improvements.</description>
+                  <teledrive:sha256>\(String(repeating: "a", count: 64))</teledrive:sha256>
+                  <enclosure url="https://example.com/TeleDrive-1.1.0.dmg" sparkle:version="110" sparkle:shortVersionString="1.1.0" length="86000000" type="application/octet-stream" />
+                </item>
+              </channel>
+            </rss>
+            """
+            let releases = try AppcastParser.parse(data: Data(xml.utf8))
+            try assertEqual(releases.count, 1)
+            try assertEqual(releases[0].version, SemanticVersion(major: 1, minor: 1, patch: 0))
+            try assertEqual(releases[0].buildNumber, 110)
+            try assertEqual(releases[0].minimumMacOSVersion, SemanticVersion(major: 14, minor: 0, patch: 0))
+            try assertEqual(releases[0].expectedSHA256, String(repeating: "a", count: 64))
+            try assertTrue(!releases[0].isCryptographicallySigned)
+        }
+
+        await run("v1.0.0 | UpdateService: blocks insecure HTTP feeds and verifies local dev feed + SHA-256") {
+            let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("TDUpdate-\(UUID().uuidString)", isDirectory: true)
+            try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+            defer { try? FileManager.default.removeItem(at: tempDir) }
+
+            let service = UpdateService(
+                currentVersion: SemanticVersion(major: 1, minor: 0, patch: 0),
+                currentMacOSVersion: SemanticVersion(major: 14, minor: 5, patch: 0),
+                downloadsDirectoryURL: tempDir.appendingPathComponent("Downloads")
+            )
+
+            // Plaintext HTTP must be rejected.
+            try assertThrows(UpdateError.insecureFeedURL("http://example.com/appcast.xml")) {
+                try service.validateFeedURL(URL(string: "http://example.com/appcast.xml")!)
+            }
+
+            // Create local dev installer artifact + matching SHA-256 appcast.
+            let fakeDMG = tempDir.appendingPathComponent("TeleDrive-1.0.1.dmg")
+            try Data("verified-dmg-content".utf8).write(to: fakeDMG)
+            let goodSHA = try FileMetadataExtractor.computeStreamingSHA256(for: fakeDMG)
+
+            let feedURL = tempDir.appendingPathComponent("appcast.xml")
+            let xml = """
+            <?xml version="1.0" encoding="utf-8"?>
+            <rss version="2.0" xmlns:sparkle="http://www.andymatuschak.org/xml-namespaces/sparkle" xmlns:teledrive="https://teledrive.local/ns">
+              <channel>
+                <item>
+                  <title>TeleDrive 1.0.1</title>
+                  <sparkle:minimumSystemVersion>14.0</sparkle:minimumSystemVersion>
+                  <description>Local development feed verification test.</description>
+                  <teledrive:sha256>\(goodSHA)</teledrive:sha256>
+                  <enclosure url="\(fakeDMG.absoluteString)" sparkle:version="101" sparkle:shortVersionString="1.0.1" length="20" />
+                </item>
+              </channel>
+            </rss>
+            """
+            try Data(xml.utf8).write(to: feedURL)
+
+            await service.checkForUpdates(customFeedURL: feedURL)
+            guard case .updateAvailable(let available) = service.state else {
+                throw TestFailure(description: "Expected updateAvailable, got \(service.state)")
+            }
+
+            let downloaded = try await service.downloadUpdate(available)
+            try assertTrue(FileManager.default.fileExists(atPath: downloaded.path))
+            try assertEqual(FileSecurityGuard.posixPermissions(at: downloaded), 0o600)
+
+            // Tampered SHA-256 must fail and discard file.
+            let badRelease = AppUpdateRelease(
+                title: "Tampered",
+                version: SemanticVersion(major: 1, minor: 0, patch: 2),
+                buildNumber: 102,
+                minimumMacOSVersion: nil,
+                releaseNotes: "",
+                downloadURL: fakeDMG,
+                expectedLength: 20,
+                expectedSHA256: String(repeating: "f", count: 64),
+                edSignature: nil,
+                publishedAt: nil
+            )
+            do {
+                _ = try await service.downloadUpdate(badRelease)
+                throw TestFailure(description: "Expected checksumMismatch error")
+            } catch let error as UpdateError {
+                if case .checksumMismatch = error {
+                    // expected
+                } else {
+                    throw TestFailure(description: "Unexpected UpdateError: \(error)")
+                }
+            }
+        }
+
         print("\nResults: \(counters.passed) passed, \(counters.failed) failed")
         if counters.failed > 0 {
             exit(1)

@@ -107,8 +107,11 @@ struct SettingsView: View {
             }
 
             Section("About") {
-                LabeledContent("Version", value: "1.0.0-rc1")
+                LabeledContent("Version", value: "1.0.0")
                 LabeledContent("Engine", value: "Telegram TDLib (1.8.71)")
+                Button("Check for Updates…") {
+                    model.isShowingUpdateSheet = true
+                }
             }
         }
         .formStyle(.grouped)

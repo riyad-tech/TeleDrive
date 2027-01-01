@@ -43,6 +43,8 @@ public final class AppModel: ObservableObject {
     }
     @Published public var isShowingInspector = false
     @Published public var isShowingDestinationSheet = false
+    @Published public var isShowingUpdateSheet = false
+    @Published public private(set) var updateState: UpdateCheckState = .idle
     @Published public var focusSearchToken = UUID()
     @Published public var requestNewFolderToken = UUID()
 
@@ -112,6 +114,7 @@ public final class AppModel: ObservableObject {
     public let backgroundSyncScheduler: BackgroundSyncScheduler
     public let backupManager: DatabaseBackupManager
     public let maintenanceService: StorageMaintenanceService
+    public let updateService: UpdateService
 
     @Published public private(set) var lastHealthReport: DatabaseHealthReport?
     @Published public private(set) var diskUsageReport: DiskUsageReport?
@@ -160,6 +163,7 @@ public final class AppModel: ObservableObject {
         )
         self.backupManager = DatabaseBackupManager()
         self.maintenanceService = StorageMaintenanceService(database: resolvedDB)
+        self.updateService = UpdateService(currentVersion: SemanticVersion(major: 1, minor: 0, patch: 0))
 
         // Hydrate persisted preferences.
         self.themeChoice = preferences.theme.rawValue
@@ -249,6 +253,13 @@ public final class AppModel: ObservableObject {
             .receive(on: DispatchQueue.main)
             .sink { [weak self] tasks in
                 self?.handleDownloadTasksUpdate(tasks)
+            }
+            .store(in: &cancellables)
+
+        updateService.$state
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] state in
+                self?.updateState = state
             }
             .store(in: &cancellables)
     }
@@ -793,6 +804,18 @@ public final class AppModel: ObservableObject {
         }
         diskUsageReport = maintenanceService.measureDiskUsage()
         statusMessage = "Cleared preview cache, recently opened history, and diagnostic logs."
+    }
+
+    public func checkForUpdates() async {
+        await updateService.checkForUpdates()
+    }
+
+    public func downloadAvailableUpdate(_ release: AppUpdateRelease) async {
+        do {
+            _ = try await updateService.downloadUpdate(release)
+        } catch {
+            errorBanner = error.localizedDescription
+        }
     }
 
     public func runStorageMaintenance() {

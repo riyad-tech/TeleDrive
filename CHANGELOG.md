@@ -2,6 +2,15 @@
 
 All notable changes to TeleDrive for macOS are documented in this file.
 
+## [1.0.0] — 2027-01-01
+
+### Final Release Completion
+- Added Universal Binary (`arm64` + `x86_64`) release build pipeline via `scripts/build-release.sh` (`lipo -create`).
+- Implemented Sparkle 2–compatible native Swift 6 Auto-Update system (`SemanticVersion`, `AppcastParser`, `UpdateService`, `UpdateSheetView`) with HTTPS enforcement, mandatory SHA-256 verification, release notes display, download progress, and user-controlled installation.
+- Added automated release verification (`scripts/verify-release.sh`: Info.plist, `lipo`, `otool`, `codesign`, DMG mount check, and dual-architecture launch verification) and checksum/appcast generation (`scripts/generate-checksums.sh`).
+- Expanded verification suite to 53 automated tests (`53 passed, 0 failed`), zero Swift 6 compiler warnings.
+- Prepared complete GitHub Release artifacts, checksums, `docs/appcast.xml`, and `docs/RELEASE_NOTES_v1.0.0.md`. *(Ad-hoc signed; Apple Developer ID signing and notarization excluded.)*
+
 ## [1.0.0-rc1] — 2027-01-01
 
 ### Phase 7 — Final QA, Release Engineering & Distribution

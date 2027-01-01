@@ -77,6 +77,12 @@ struct TeleDriveApp: App {
                 }
                 .keyboardShortcut("r", modifiers: [.command])
                 .disabled(!appModel.isConnected || appModel.isSyncing)
+
+                Divider()
+
+                Button("Check for Updates…") {
+                    appModel.isShowingUpdateSheet = true
+                }
             }
         }
 

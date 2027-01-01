@@ -62,6 +62,10 @@ struct RootView: View {
             DestinationSheetView()
                 .environmentObject(model)
         }
+        .sheet(isPresented: $model.isShowingUpdateSheet) {
+            UpdateSheetView()
+                .environmentObject(model)
+        }
         .confirmationDialog(
             "Remove storage destination from TeleDrive?",
             isPresented: Binding(
