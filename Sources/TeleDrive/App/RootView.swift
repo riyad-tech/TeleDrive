@@ -4,6 +4,7 @@ import TeleDriveCore
 struct RootView: View {
     @EnvironmentObject private var model: AppModel
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.openWindow) private var openWindow
     @State private var destinationToRemove: StorageDestination?
     @State private var columnVisibility: NavigationSplitViewVisibility = .all
 
@@ -361,14 +362,25 @@ struct RootView: View {
                         }
                     }
                 }
-                Button { model.connect() } label: {
-                    Label(
-                        model.isConnected ? "Account & Session" : "Connect Telegram",
-                        systemImage: model.isConnected ? "person.crop.circle" : "person.crop.circle.badge.plus"
-                    )
-                    .frame(maxWidth: .infinity, alignment: .leading)
+                HStack(spacing: 6) {
+                    Button { model.connect() } label: {
+                        Label(
+                            model.isConnected ? "Account & Session" : "Connect Telegram",
+                            systemImage: model.isConnected ? "person.crop.circle" : "person.crop.circle.badge.plus"
+                        )
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                    .buttonStyle(.bordered)
+
+                    Button {
+                        openWindow(id: "about")
+                    } label: {
+                        Image(systemName: "info.circle")
+                    }
+                    .buttonStyle(.bordered)
+                    .help("About TeleDrive")
+                    .accessibilityLabel("About TeleDrive")
                 }
-                .buttonStyle(.bordered)
             }
         }
         .padding(14)

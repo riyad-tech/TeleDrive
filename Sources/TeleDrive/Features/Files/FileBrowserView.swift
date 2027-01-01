@@ -450,7 +450,13 @@ struct FileBrowserView: View {
             RoundedRectangle(cornerRadius: 10)
                 .strokeBorder(isSelected ? Color.accentColor : Color.clear, lineWidth: 1.5)
         }
-        .onTapGesture(count: 2) { model.previewFile(file) }
+        .contentShape(Rectangle())
+        .highPriorityGesture(
+            TapGesture(count: 2).onEnded {
+                model.selectedFileIDs = [file.id]
+                model.previewFile(file)
+            }
+        )
         .onTapGesture(count: 1) {
             if NSEvent.modifierFlags.contains(.command) {
                 if isSelected {
@@ -514,12 +520,9 @@ struct FileBrowserView: View {
                                 .foregroundStyle(.orange)
                         }
                     }
-                    .contentShape(Rectangle())
-                    .onTapGesture(count: 2) { model.previewFile(file) }
                     .onDrag {
                         NSItemProvider(object: String(file.telegramMessageID) as NSString)
                     }
-                    .contextMenu { fileContextMenu(file) }
                 }
 
                 TableColumn("Type") { file in
@@ -564,6 +567,18 @@ struct FileBrowserView: View {
                 }
                 .width(92)
             }
+            .contextMenu(forSelectionType: DriveFile.ID.self) { selectedIDs in
+                let matched = model.visibleFiles.filter { selectedIDs.contains($0.id) }
+                if let primary = matched.first {
+                    fileContextMenu(primary, overrideTargets: matched)
+                }
+            } primaryAction: { selectedIDs in
+                if let firstID = selectedIDs.first,
+                   let file = model.visibleFiles.first(where: { $0.id == firstID }) {
+                    model.selectedFileIDs = selectedIDs
+                    model.previewFile(file)
+                }
+            }
             .padding(.horizontal, 14)
         }
     }
@@ -587,12 +602,17 @@ struct FileBrowserView: View {
     }
 
     @ViewBuilder
-    private func fileContextMenu(_ file: DriveFile) -> some View {
-        let targets = model.selectedFileIDs.contains(file.id) && model.selectedFiles.count > 1
-            ? model.selectedFiles
-            : [file]
+    private func fileContextMenu(_ file: DriveFile, overrideTargets: [DriveFile]? = nil) -> some View {
+        let targets: [DriveFile] = {
+            if let overrideTargets, !overrideTargets.isEmpty {
+                return overrideTargets
+            }
+            return model.selectedFileIDs.contains(file.id) && model.selectedFiles.count > 1
+                ? model.selectedFiles
+                : [file]
+        }()
 
-        Button("Quick Look") { model.previewFile(file) }
+        Button("Preview / Quick Look") { model.previewFile(file) }
         Button(model.isFavorite(file) ? "Remove from Favorites" : "Add to Favorites") {
             model.toggleFavorite(file)
         }

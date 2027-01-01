@@ -2,91 +2,108 @@ import AppKit
 import SwiftUI
 import TeleDriveCore
 
-/// Subtle, Light/Dark-adaptive external support button for Buy Me a Coffee.
+/// Subtle, Light/Dark-adaptive "Buy Me a Coffee" button with "Link Coming Soon" caption.
+/// Remains visually present and strictly non-navigating until a verified HTTPS donation URL is configured.
 struct SupportCoffeeButton: View {
     @Environment(\.colorScheme) private var colorScheme
-    @State private var showUnconfiguredNotice = false
+
+    private var activeURL: URL? {
+        TeleDriveBrandInfo.activeDonationURL()
+    }
 
     private var accentColor: Color {
         colorScheme == .dark
             ? Color(red: 0.98, green: 0.78, blue: 0.28)
-            : Color(red: 0.70, green: 0.45, blue: 0.04)
+            : Color(red: 0.68, green: 0.43, blue: 0.03)
     }
 
     var body: some View {
-        Button {
-            if let url = TeleDriveBrandInfo.activeDonationURL() {
-                NSWorkspace.shared.open(url)
-            } else {
-                showUnconfiguredNotice = true
-            }
-        } label: {
-            Label(TeleDriveBrandInfo.supportButtonTitle, systemImage: "cup.and.saucer.fill")
-                .font(.callout.weight(.medium))
-                .foregroundStyle(accentColor)
-                .padding(.horizontal, 12)
-                .padding(.vertical, 7)
-                .background(
-                    accentColor.opacity(colorScheme == .dark ? 0.14 : 0.10),
-                    in: RoundedRectangle(cornerRadius: 8, style: .continuous)
-                )
-                .overlay {
-                    RoundedRectangle(cornerRadius: 8, style: .continuous)
-                        .strokeBorder(accentColor.opacity(0.28), lineWidth: 0.75)
+        VStack(spacing: 4) {
+            Button {
+                if let url = activeURL {
+                    NSWorkspace.shared.open(url)
                 }
-        }
-        .buttonStyle(.plain)
-        .accessibilityLabel(TeleDriveBrandInfo.supportButtonTitle)
-        .alert("Donation URL Not Configured", isPresented: $showUnconfiguredNotice) {
-            Button("OK", role: .cancel) {}
-        } message: {
-            Text("Set the `TeleDriveDonationURL` key in Info.plist (or `TeleDriveBrandInfo.placeholderDonationURLString`) to your verified Buy Me a Coffee HTTPS link before enabling external donations.")
+            } label: {
+                Label(TeleDriveBrandInfo.supportButtonTitle, systemImage: "cup.and.saucer.fill")
+                    .font(.callout.weight(.medium))
+                    .foregroundStyle(accentColor)
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 7)
+                    .background(
+                        accentColor.opacity(colorScheme == .dark ? 0.14 : 0.10),
+                        in: RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    )
+                    .overlay {
+                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                            .strokeBorder(accentColor.opacity(0.28), lineWidth: 0.75)
+                    }
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(TeleDriveBrandInfo.supportButtonTitle)
+            .accessibilityHint(activeURL == nil ? TeleDriveBrandInfo.supportComingSoonCaption : "Opens Buy Me a Coffee in your browser")
+
+            if activeURL == nil {
+                Text(TeleDriveBrandInfo.supportComingSoonCaption)
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+            }
         }
     }
 }
 
 /// Dedicated native macOS About TeleDrive window.
 struct AboutTeleDriveView: View {
+    @Environment(\.colorScheme) private var colorScheme
+
     private var versionText: String {
         let short = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.0.0"
-        let build = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "100"
-        return "Version \(short) (\(build))"
+        return "Version \(short)"
+    }
+
+    private var brandAccent: Color {
+        colorScheme == .dark
+            ? TeleDriveTheme.Brand.cyanDark
+            : TeleDriveTheme.Brand.cyanLight
     }
 
     var body: some View {
-        VStack(spacing: 16) {
-            TeleDriveWordmarkLockup(
-                size: .prominent,
-                subtitle: "Native macOS Telegram Cloud Storage"
-            )
-            .padding(.top, 8)
+        VStack(spacing: 14) {
+            TeleDriveBrandMark(size: 56, showTileBackground: true)
+                .padding(.top, 8)
 
             VStack(spacing: 4) {
+                HStack(spacing: 0) {
+                    Text("Tele")
+                        .foregroundStyle(.primary)
+                    Text("Drive")
+                        .foregroundStyle(brandAccent)
+                }
+                .font(.system(size: 24, weight: .semibold))
+                .tracking(-0.45)
+
                 Text(versionText)
                     .font(.callout.monospacedDigit())
                     .foregroundStyle(.secondary)
-                Text(TeleDriveBrandInfo.engineDescription)
-                    .font(.caption)
-                    .foregroundStyle(.tertiary)
             }
 
+            Text(TeleDriveBrandInfo.tagline)
+                .font(.subheadline)
+                .foregroundStyle(.secondary)
+                .multilineTextAlignment(.center)
+
             Divider()
-                .frame(maxWidth: 260)
+                .frame(maxWidth: 240)
+                .padding(.vertical, 2)
 
             Text(TeleDriveBrandInfo.developerCredit)
                 .font(.subheadline.weight(.medium))
                 .foregroundStyle(.primary)
 
             SupportCoffeeButton()
-
-            Text("Local virtual folders and queues are stored in SQLite. API credentials and TDLib database keys are stored in macOS Keychain.")
-                .font(.caption2)
-                .foregroundStyle(.tertiary)
-                .multilineTextAlignment(.center)
-                .frame(maxWidth: 320)
-                .padding(.top, 4)
+                .padding(.top, 2)
         }
-        .padding(24)
-        .frame(width: 390, height: 320)
+        .padding(.horizontal, 28)
+        .padding(.vertical, 24)
+        .frame(width: 360, height: 320)
     }
 }

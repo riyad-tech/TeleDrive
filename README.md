@@ -113,5 +113,10 @@ See [CHANGELOG.md](CHANGELOG.md), [docs/RELEASE_NOTES_v1.0.0.md](docs/RELEASE_NO
 
 ## Developer & Support
 
-- **Developed by Riyad Hasan**
-- **Support TeleDrive — Buy Me a Coffee:** Available in **About TeleDrive** and **Settings → About**. To enable your live donation link, set `TeleDriveDonationURL` in `Info.plist` (or replace `TeleDriveBrandInfo.placeholderDonationURLString`) with your verified `https://buymeacoffee.com/...` URL.
+- **Developed by Riyad Hasan** (shown in **About TeleDrive** and **Settings → About**).
+- **Buy Me a Coffee** (*Link Coming Soon*): Visually present in **About TeleDrive** and **Settings → About** and strictly non-navigating until a verified `https://` donation URL is configured via `TeleDriveDonationURL` in `Info.plist`.
+
+## Update Engine Notes
+
+- TeleDrive includes a native Swift 6 Sparkle-appcast-compatible **Download-and-Verify** update engine (`AppcastParser` + `UpdateService`) enforcing HTTPS remote feeds, disk-space validation, byte-length validation, download cancellation, and mandatory SHA-256 verification before opening the verified `.dmg` for manual installation.
+- **Limitation:** Because this release is ad-hoc signed and not notarized (and does not bundle Sparkle's `SPUUpdater` privileged installer), automatic silent in-place bundle replacement is intentionally not enabled; public automatic updates require Developer ID signing, notarization, and EdDSA feed signatures.

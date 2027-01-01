@@ -99,24 +99,32 @@ struct UpdateSheetView: View {
             }
 
         case .downloading(let release, let progress):
-            VStack(alignment: .leading, spacing: 8) {
+            VStack(alignment: .leading, spacing: 10) {
                 Text("Downloading \(release.title)…").font(.headline)
                 ProgressView(value: progress)
-                Text("\(Int(progress * 100))% • Verifying SHA-256 upon completion")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+                HStack {
+                    Text("\(Int(progress * 100))% • Verifying size & SHA-256 upon completion")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    Button("Cancel Download") {
+                        model.cancelUpdateDownload()
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                }
             }
 
         case .readyToInstall(let release, let url):
             VStack(alignment: .leading, spacing: 12) {
-                Label("Verified \(release.title) ready to install", systemImage: "checkmark.shield.fill")
+                Label("Download Verified — Ready for Manual Installation", systemImage: "checkmark.shield.fill")
                     .font(.headline)
                     .foregroundStyle(.green)
-                Text("SHA-256 integrity check passed. Open the disk image to install TeleDrive manually.")
+                Text("SHA-256 integrity check passed for \(release.title). TeleDrive uses a download-and-verify workflow rather than automatic in-place bundle replacement — open the verified disk image to install.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
                 HStack {
-                    Button("Open Verified Installer…") {
+                    Button("Open Verified Disk Image…") {
                         NSWorkspace.shared.open(url)
                     }
                     .buttonStyle(.borderedProminent)

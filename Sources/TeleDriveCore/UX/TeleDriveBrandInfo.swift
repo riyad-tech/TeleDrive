@@ -3,8 +3,10 @@ import Foundation
 /// Centralized brand metadata, developer attribution, and external support configuration.
 public enum TeleDriveBrandInfo {
     public static let appName = "TeleDrive"
+    public static let tagline = "Personal cloud storage powered by Telegram."
     public static let developerCredit = "Developed by Riyad Hasan"
-    public static let supportButtonTitle = "Support TeleDrive — Buy Me a Coffee"
+    public static let supportButtonTitle = "Buy Me a Coffee"
+    public static let supportComingSoonCaption = "Link Coming Soon"
     public static let engineDescription = "Telegram TDLib (1.8.71)"
 
     /// Placeholder URL used until the developer configures a verified external Buy Me a Coffee URL.

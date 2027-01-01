@@ -110,20 +110,21 @@ struct SettingsView: View {
             Section("About") {
                 TeleDriveWordmarkLockup(
                     size: .regular,
-                    subtitle: "Native macOS Telegram Cloud Storage"
+                    subtitle: TeleDriveBrandInfo.tagline
                 )
                 .padding(.vertical, 4)
                 LabeledContent("Version", value: "1.0.0")
                 LabeledContent("Engine", value: TeleDriveBrandInfo.engineDescription)
                 LabeledContent("Developer", value: TeleDriveBrandInfo.developerCredit)
-                HStack(spacing: 10) {
+                HStack(alignment: .top, spacing: 12) {
                     SupportCoffeeButton()
                     Spacer()
                     Button("Check for Updates…") {
                         model.isShowingUpdateSheet = true
                     }
+                    .padding(.top, 4)
                 }
-                .padding(.top, 4)
+                .padding(.top, 6)
             }
         }
         .formStyle(.grouped)

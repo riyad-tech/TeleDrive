@@ -690,6 +690,16 @@ public final class AppModel: ObservableObject {
             return
         }
 
+        // Prevent duplicate preview sheets if the user double-clicks an already-previewing file.
+        if previewingFile?.id == file.id {
+            return
+        }
+
+        // Cancel any in-flight preview download when switching to a different file.
+        if let current = previewingFile, current.id != file.id {
+            previewCache.cancelActivePreview()
+        }
+
         // Open Universal Preview Sheet (handles cached inline preview, live download progress,
         // large-file confirmation, and metadata fallback cleanly without blocking).
         previewingFile = file
@@ -866,9 +876,15 @@ public final class AppModel: ObservableObject {
     public func downloadAvailableUpdate(_ release: AppUpdateRelease) async {
         do {
             _ = try await updateService.downloadUpdate(release)
+        } catch let error as UpdateError where error == .downloadCancelled {
+            // Cancelled cleanly by user.
         } catch {
             errorBanner = error.localizedDescription
         }
+    }
+
+    public func cancelUpdateDownload() {
+        updateService.cancelDownload()
     }
 
     public func runStorageMaintenance() {

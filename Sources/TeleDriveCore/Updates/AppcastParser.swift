@@ -100,6 +100,8 @@ public enum UpdateError: LocalizedError, Equatable, Sendable {
     case invalidFeedXML(String)
     case missingChecksumOrSignature
     case downloadFailed(String)
+    case downloadCancelled
+    case fileSizeMismatch(expected: Int64, actual: Int64)
     case checksumMismatch(expected: String, actual: String)
     case unsupportedMacOSVersion(required: String)
 
@@ -113,6 +115,10 @@ public enum UpdateError: LocalizedError, Equatable, Sendable {
             return "Update metadata is missing a SHA-256 checksum or EdDSA signature and cannot be verified."
         case .downloadFailed(let detail):
             return "Update download failed: \(detail)"
+        case .downloadCancelled:
+            return "Update download was cancelled."
+        case .fileSizeMismatch(let expected, let actual):
+            return "Downloaded update size (\(actual) bytes) did not match expected size (\(expected) bytes) and was discarded."
         case .checksumMismatch:
             return "Downloaded update failed SHA-256 integrity verification and was discarded."
         case .unsupportedMacOSVersion(let required):
@@ -124,6 +130,7 @@ public enum UpdateError: LocalizedError, Equatable, Sendable {
 /// Parses standard Sparkle 2 Appcast RSS/XML feeds into `AppUpdateRelease` records.
 public final class AppcastParser: NSObject, XMLParserDelegate {
     private var releases: [AppUpdateRelease] = []
+    private var sawChannel = false
     private var inItem = false
     private var currentElement = ""
     private var currentText = ""
@@ -148,6 +155,9 @@ public final class AppcastParser: NSObject, XMLParserDelegate {
             let reason = delegate.parseFailure ?? parser.parserError?.localizedDescription ?? "Unknown XML error"
             throw UpdateError.invalidFeedXML(reason)
         }
+        guard delegate.sawChannel else {
+            throw UpdateError.invalidFeedXML("Missing <channel> element in appcast XML.")
+        }
         return delegate.releases.sorted(by: { $0.version > $1.version })
     }
 
@@ -155,7 +165,9 @@ public final class AppcastParser: NSObject, XMLParserDelegate {
         currentElement = elementName
         currentText = ""
 
-        if elementName == "item" {
+        if elementName == "channel" {
+            sawChannel = true
+        } else if elementName == "item" {
             inItem = true
             itemTitle = ""
             itemDescription = ""

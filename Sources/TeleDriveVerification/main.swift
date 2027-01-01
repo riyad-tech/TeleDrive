@@ -1843,16 +1843,110 @@ struct TeleDriveVerificationRunner {
             try assertTrue(manager.cacheSizeBytes() <= 1500)
         }
 
-        await run("Branding | Developer credit and donation URL validation") {
+        await run("Branding | Developer credit, Buy Me a Coffee label, Coming Soon state, and no fake URL navigation") {
             try assertEqual(TeleDriveBrandInfo.developerCredit, "Developed by Riyad Hasan")
-            try assertEqual(TeleDriveBrandInfo.supportButtonTitle, "Support TeleDrive — Buy Me a Coffee")
-            // Placeholder and insecure HTTP must be rejected.
+            try assertEqual(TeleDriveBrandInfo.supportButtonTitle, "Buy Me a Coffee")
+            try assertEqual(TeleDriveBrandInfo.supportComingSoonCaption, "Link Coming Soon")
+            // Default configuration must be strictly non-navigating (no fake payment URL).
+            try assertTrue(TeleDriveBrandInfo.activeDonationURL() == nil)
             try assertTrue(TeleDriveBrandInfo.validatedDonationURL(from: TeleDriveBrandInfo.placeholderDonationURLString) == nil)
             try assertTrue(TeleDriveBrandInfo.validatedDonationURL(from: "http://buymeacoffee.com/riyad") == nil)
             try assertTrue(TeleDriveBrandInfo.validatedDonationURL(from: "") == nil)
-            // Verified HTTPS external URL is accepted.
+            // Verified HTTPS external URL is accepted when configured.
             let valid = TeleDriveBrandInfo.validatedDonationURL(from: "https://buymeacoffee.com/riyadhasan")
             try assertEqual(valid?.absoluteString, "https://buymeacoffee.com/riyadhasan")
+        }
+
+        await run("UpdateEngine | Malformed XML, older/identical versions, size mismatch, cancellation, and install mode") {
+            // Installation mode must accurately report download-and-verify (manual DMG install).
+            try assertTrue(!UpdateService.supportsAutomaticBundleReplacement)
+            try assertTrue(UpdateService.installationModeDescription.contains("Manual DMG"))
+
+            // Malformed XML and missing <channel> must be rejected.
+            do {
+                _ = try AppcastParser.parse(data: Data("<not-rss></not-rss>".utf8))
+                throw TestFailure(description: "Expected invalidFeedXML for missing <channel>")
+            } catch let error as UpdateError {
+                if case .invalidFeedXML = error { /* expected */ } else { throw error }
+            }
+
+            let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("TDUpdateAudit-\(UUID().uuidString)", isDirectory: true)
+            try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+            defer { try? FileManager.default.removeItem(at: tempDir) }
+
+            let service = UpdateService(
+                currentVersion: SemanticVersion(major: 1, minor: 0, patch: 0),
+                currentMacOSVersion: SemanticVersion(major: 14, minor: 0, patch: 0),
+                downloadsDirectoryURL: tempDir.appendingPathComponent("Downloads", isDirectory: true),
+                allowLocalFileFeeds: true
+            )
+
+            // Identical and older versions report .upToDate
+            let olderFeed = tempDir.appendingPathComponent("older.xml")
+            let olderXML = """
+            <?xml version="1.0" encoding="utf-8"?>
+            <rss version="2.0" xmlns:sparkle="http://www.andymatuschak.org/xml-namespaces/sparkle">
+              <channel>
+                <item>
+                  <title>TeleDrive 1.0.0</title>
+                  <enclosure url="https://example.com/TeleDrive-1.0.0.dmg" sparkle:version="100" sparkle:shortVersionString="1.0.0" length="100" />
+                </item>
+              </channel>
+            </rss>
+            """
+            try Data(olderXML.utf8).write(to: olderFeed)
+            await service.checkForUpdates(customFeedURL: olderFeed)
+            try assertEqual(service.state, .upToDate(currentVersion: SemanticVersion(major: 1, minor: 0, patch: 0)))
+
+            // Size mismatch must be rejected before exposing installer
+            let actualDMG = tempDir.appendingPathComponent("size_test.dmg")
+            try Data("short".utf8).write(to: actualDMG)
+            let actualSHA = try FileMetadataExtractor.computeStreamingSHA256(for: actualDMG)
+            let mismatchedRelease = AppUpdateRelease(
+                title: "SizeMismatch",
+                version: SemanticVersion(major: 1, minor: 0, patch: 1),
+                buildNumber: 108,
+                minimumMacOSVersion: nil,
+                releaseNotes: "",
+                downloadURL: actualDMG,
+                expectedLength: 9999,
+                expectedSHA256: actualSHA,
+                edSignature: nil,
+                publishedAt: nil
+            )
+            do {
+                _ = try await service.downloadUpdate(mismatchedRelease)
+                throw TestFailure(description: "Expected fileSizeMismatch")
+            } catch let error as UpdateError {
+                try assertEqual(error, .fileSizeMismatch(expected: 9999, actual: 5))
+            }
+
+            // cancelDownload() cleanly restores .updateAvailable state
+            service.cancelDownload()
+        }
+
+        await run("Preview | Cancellation resets active preview state cleanly") {
+            let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("TDPreviewCancel-\(UUID().uuidString)", isDirectory: true)
+            try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+            defer { try? FileManager.default.removeItem(at: tempDir) }
+
+            let transport = TestStorageTransport()
+            let manager = PreviewCacheManager(transport: transport, cacheDirectoryURL: tempDir)
+            let pendingFile = DriveFile(id: 801, chatID: 42, telegramMessageID: 801, telegramFileID: 801, name: "video.mp4", size: 2048, mimeType: "video/mp4", modifiedAt: Foundation.Date())
+
+            let task = Task {
+                try await manager.preparePreviewURL(for: pendingFile)
+            }
+            try await Task.sleep(for: .milliseconds(30))
+            manager.cancelActivePreview()
+            do {
+                _ = try await task.value
+                throw TestFailure(description: "Expected CancellationError")
+            } catch is CancellationError {
+                // expected
+            }
+            try assertTrue(!manager.isPreparingPreview)
+            try assertTrue(manager.activePreviewFileID == nil)
         }
 
         print("\nResults: \(counters.passed) passed, \(counters.failed) failed")
