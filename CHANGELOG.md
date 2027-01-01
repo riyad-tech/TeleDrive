@@ -4,6 +4,12 @@ All notable changes to TeleDrive for macOS are documented in this file.
 
 ## [Unreleased]
 
+### New Features & Enhancements
+- **Direct Recursive Folder Upload (`Upload Folder…`, `⌘⇧U`, and Drag-and-Drop Folders):** Added `FolderUploadCoordinator` and SQLite schema migration v3 (`upload_queue_folder_batches`) to recursively enumerate nested directories, create matching local virtual folders (including empty directories), disambiguate filename collisions, preserve hierarchy across sync and restart, and provide batch progress, Cancel Folder Upload, and Retry Failed controls.
+- **Universal File Preview & Advanced Quick Look:** Upgraded `PreviewCacheManager` (`PreviewFormatKind` classification, live download progress, disk-space validation, corrupt/0-byte file rejection, explicit large-file download confirmation, cancellation on file switch, and LRU eviction), `QuickLookPresenter` (Spacebar toggle/dismissal, multi-file navigation, `InlineQuickLookView`), and added `FilePreviewSheet` with double-click preview in both Grid and List views.
+- **Developer Credit & Support:** Added dedicated **About TeleDrive** window (`CommandGroup(replacing: .appInfo)`) and updated **Settings → About** with `Developed by Riyad Hasan` and the `Support TeleDrive — Buy Me a Coffee` button backed by configurable, HTTPS-validated `TeleDriveBrandInfo` (using an explicit placeholder until a live donation URL is configured).
+- Expanded automated verification suite to 62 tests (`62 passed, 0 failed`), zero Swift 6 compiler warnings.
+
 ### Bug Fixes & Reliability
 - **Fixed critical launch crash after Telegram API configuration (`SIGTRAP` / `_dispatch_assert_queue_fail`):** Bridged `TDLibClientManager.createClient` through a strictly `nonisolated` `@Sendable` update handler so TDLib background queue callbacks never trip Swift 6 `@MainActor` runtime isolation assertions.
 - **Fixed startup freeze at 99.7% CPU:** Resolved `MenuBarExtra` KVO binding feedback loop in `TeleDriveApp` and moved SQLite health checks and disk usage scans off the main thread into staged async `AppModel.bootstrap()`.

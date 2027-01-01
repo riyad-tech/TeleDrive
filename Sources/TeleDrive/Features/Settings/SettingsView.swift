@@ -114,10 +114,16 @@ struct SettingsView: View {
                 )
                 .padding(.vertical, 4)
                 LabeledContent("Version", value: "1.0.0")
-                LabeledContent("Engine", value: "Telegram TDLib (1.8.71)")
-                Button("Check for Updates…") {
-                    model.isShowingUpdateSheet = true
+                LabeledContent("Engine", value: TeleDriveBrandInfo.engineDescription)
+                LabeledContent("Developer", value: TeleDriveBrandInfo.developerCredit)
+                HStack(spacing: 10) {
+                    SupportCoffeeButton()
+                    Spacer()
+                    Button("Check for Updates…") {
+                        model.isShowingUpdateSheet = true
+                    }
                 }
+                .padding(.top, 4)
             }
         }
         .formStyle(.grouped)

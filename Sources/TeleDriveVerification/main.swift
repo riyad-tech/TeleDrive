@@ -389,10 +389,10 @@ struct TeleDriveVerificationRunner {
 
         await run("Phase 2 | SQLiteDatabase: migrations are idempotent and transactions roll back on error") {
             let db = try StorageDatabase(path: ":memory:")
-            try assertEqual(try db.schemaVersion(), 2)
+            try assertEqual(try db.schemaVersion(), DatabaseBackupManager.latestSupportedSchemaVersion)
             // Running migrations again is a no-op.
             try db.sqlite.migrate(StorageDatabase.migrations)
-            try assertEqual(try db.schemaVersion(), 2)
+            try assertEqual(try db.schemaVersion(), DatabaseBackupManager.latestSupportedSchemaVersion)
 
             // Verify transaction rollback leaves table untouched.
             do {
@@ -667,9 +667,9 @@ struct TeleDriveVerificationRunner {
                 bindings: [.integer(42), .integer(101), .integer(1), .text("r1"), .text("u1"), .text("legacy.pdf"), .integer(2048), .text("application/pdf"), .real(1_700_000_000), .integer(0)]
             )
 
-            // Apply migration v2 on top of v1 database.
+            // Apply migrations v2+v3 on top of v1 database.
             try sqlite.migrate(StorageDatabase.migrations)
-            try assertEqual(try sqlite.currentSchemaVersion(), 2)
+            try assertEqual(try sqlite.currentSchemaVersion(), DatabaseBackupManager.latestSupportedSchemaVersion)
 
             let rows = try sqlite.query("SELECT name, display_name, folder_id FROM files WHERE telegram_message_id = 101;")
             try assertEqual(rows.count, 1)
@@ -1039,7 +1039,7 @@ struct TeleDriveVerificationRunner {
             let health = try db.sqlite.checkHealth()
             try assertTrue(health.isHealthy)
             try assertEqual(health.foreignKeyViolationCount, 0)
-            try assertEqual(health.schemaVersion, 2)
+            try assertEqual(health.schemaVersion, DatabaseBackupManager.latestSupportedSchemaVersion)
         }
 
         await run("Phase 5 | DatabaseBackupManager: online backup, validation, rotation, restore confirmation, and quarantine") {
@@ -1063,7 +1063,7 @@ struct TeleDriveVerificationRunner {
             let validation = try manager.validateBackup(at: backup.url)
             try assertTrue(validation.isValid)
             try assertEqual(validation.fileCount, 1)
-            try assertEqual(validation.schemaVersion, 2)
+            try assertEqual(validation.schemaVersion, DatabaseBackupManager.latestSupportedSchemaVersion)
 
             // Reject future incompatible schema version.
             let futureURL = tempDir.appendingPathComponent("future.sqlite")
@@ -1679,6 +1679,180 @@ struct TeleDriveVerificationRunner {
             } catch let error as TeleDriveError {
                 try assertEqual(error, .invalidAPICredentials)
             }
+        }
+
+        await run("FolderUpload | Nested hierarchy, empty dirs, hidden skip, collisions, and destination mapping") {
+            let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("TDFolderUp-\(UUID().uuidString)", isDirectory: true)
+            try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+            defer { try? FileManager.default.removeItem(at: tempDir) }
+
+            let rootDir = tempDir.appendingPathComponent("ProjectDocs", isDirectory: true)
+            let subDir = rootDir.appendingPathComponent("Design/Specs", isDirectory: true)
+            let emptyDir = rootDir.appendingPathComponent("EmptyArchive", isDirectory: true)
+            try FileManager.default.createDirectory(at: subDir, withIntermediateDirectories: true)
+            try FileManager.default.createDirectory(at: emptyDir, withIntermediateDirectories: true)
+
+            try Data("readme-content".utf8).write(to: rootDir.appendingPathComponent("README.txt"))
+            try Data("spec-pdf".utf8).write(to: subDir.appendingPathComponent("spec.pdf"))
+            try Data("hidden-secret".utf8).write(to: rootDir.appendingPathComponent(".DS_Store"))
+            try Data("hidden-env".utf8).write(to: rootDir.appendingPathComponent(".env"))
+
+            let db = try StorageDatabase(path: ":memory:")
+            try db.upsertDestination(StorageDestination(chatID: 77, title: "Work Channel", kind: .privateChannel, isDefault: true))
+            let transport = TestStorageTransport()
+            let engine = UploadEngine(transport: transport, database: db, stagingDirectoryURL: tempDir.appendingPathComponent("Staging"))
+            let coordinator = FolderUploadCoordinator(database: db, uploadEngine: engine)
+
+            let result = try coordinator.enqueueFolder(at: rootDir, chatID: 77, parentFolderID: nil)
+            try assertEqual(result.rootFolderName, "ProjectDocs")
+            try assertEqual(result.enqueuedFilesCount, 2)
+            // ProjectDocs, Design, Specs, EmptyArchive = 4 virtual folders
+            try assertEqual(result.createdFoldersCount, 4)
+            try assertTrue(result.skippedHiddenOrSystemCount >= 0)
+
+            let allFolders = try db.fetchFolders(chatID: 77, allInChat: true)
+            try assertEqual(allFolders.count, 4)
+            try assertTrue(allFolders.contains(where: { $0.name == "EmptyArchive" }))
+            let specsFolder = allFolders.first(where: { $0.name == "Specs" })
+            try assertTrue(specsFolder != nil)
+
+            // Re-uploading the same folder disambiguates colliding filenames cleanly.
+            let second = try coordinator.enqueueFolder(at: rootDir, chatID: 77, parentFolderID: nil)
+            try assertEqual(second.enqueuedFilesCount, 2)
+            try assertEqual(second.createdFoldersCount, 0) // reuses existing virtual folders
+
+            // Verify batch cancellation and retry work cleanly.
+            try assertTrue(engine.folderUploadBatches.count >= 2)
+            await engine.cancelBatch(batchID: second.batchID)
+            let retried = engine.retryFailedInBatch(batchID: second.batchID)
+            try assertEqual(retried, 2)
+        }
+
+        await run("FolderUpload | 100-file nested folder benchmark and restart recovery") {
+            let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("TDFolder100-\(UUID().uuidString)", isDirectory: true)
+            try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+            defer { try? FileManager.default.removeItem(at: tempDir) }
+
+            let rootDir = tempDir.appendingPathComponent("Batch100", isDirectory: true)
+            for d in 1...5 {
+                let sub = rootDir.appendingPathComponent("Sub_\(d)", isDirectory: true)
+                try FileManager.default.createDirectory(at: sub, withIntermediateDirectories: true)
+                for f in 1...20 {
+                    try Data("file-\(d)-\(f)".utf8).write(to: sub.appendingPathComponent("item_\(f).txt"))
+                }
+            }
+
+            let dbPath = tempDir.appendingPathComponent("folder100.sqlite").path
+            let db = try StorageDatabase(path: dbPath)
+            let transport = TestStorageTransport()
+            transport.connectionState = .waitingForNetwork // queue without sending immediately
+            let engine = UploadEngine(transport: transport, database: db, stagingDirectoryURL: tempDir.appendingPathComponent("Staging"))
+            let coordinator = FolderUploadCoordinator(database: db, uploadEngine: engine)
+
+            let start = CFAbsoluteTimeGetCurrent()
+            let res = try coordinator.enqueueFolder(at: rootDir, chatID: 42, parentFolderID: nil)
+            let elapsedMs = (CFAbsoluteTimeGetCurrent() - start) * 1000.0
+            print("  [Benchmark 100-file folder enqueue] \(String(format: "%.1f", elapsedMs)) ms")
+            try assertEqual(res.enqueuedFilesCount, 100)
+            try assertEqual(res.createdFoldersCount, 6)
+
+            // Simulate app restart: persisted tasks retain targetFolderID and batchID.
+            let reopened = try StorageDatabase(path: dbPath)
+            let persistedTasks = try reopened.fetchUploadTasks()
+            try assertEqual(persistedTasks.count, 100)
+            try assertTrue(persistedTasks.allSatisfy { $0.targetFolderID != nil && $0.batchID == res.batchID })
+        }
+
+        await run("Preview | Format classification, remote download, cache reuse, corrupt check, large override, and LRU eviction") {
+            try assertEqual(PreviewFormatKind.classify(fileName: "photo.heic", mimeType: "image/heic"), .image)
+            try assertEqual(PreviewFormatKind.classify(fileName: "report.pdf", mimeType: "application/pdf"), .pdf)
+            try assertEqual(PreviewFormatKind.classify(fileName: "deck.pptx", mimeType: "application/vnd.ms-powerpoint"), .officeDocument)
+            try assertEqual(PreviewFormatKind.classify(fileName: "clip.mov", mimeType: "video/quicktime"), .video)
+            try assertEqual(PreviewFormatKind.classify(fileName: "track.aac", mimeType: "audio/aac"), .audio)
+            try assertEqual(PreviewFormatKind.classify(fileName: "archive.bin", mimeType: "application/octet-stream"), .other)
+            try assertTrue(!PreviewFormatKind.other.supportsNativeQuickLook)
+
+            let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("TDPreview-\(UUID().uuidString)", isDirectory: true)
+            try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+            defer { try? FileManager.default.removeItem(at: tempDir) }
+
+            let cacheDir = tempDir.appendingPathComponent("PreviewCache", isDirectory: true)
+            let transport = TestStorageTransport()
+            let manager = PreviewCacheManager(
+                transport: transport,
+                cacheDirectoryURL: cacheDir,
+                maxAutoPreviewBytes: 1024,
+                maxCacheBytes: 1500
+            )
+
+            // 1. Corrupt (0-byte) remote file rejected
+            let emptyRemote = tempDir.appendingPathComponent("empty.png")
+            try Data().write(to: emptyRemote)
+            transport.downloadSnapshotProvider = { _ in
+                TelegramFileSnapshot(
+                    fileID: 501, size: 100, expectedSize: 100, localPath: emptyRemote.path,
+                    isDownloadingActive: false, isDownloadingCompleted: true, downloadedSize: 100,
+                    remoteID: "r501", remoteUniqueID: "u501",
+                    isUploadingActive: false, isUploadingCompleted: true, uploadedSize: 100
+                )
+            }
+            let corruptFile = DriveFile(id: 501, chatID: 42, telegramMessageID: 501, telegramFileID: 501, name: "empty.png", size: 100, mimeType: "image/png", modifiedAt: Foundation.Date())
+            do {
+                _ = try await manager.preparePreviewURL(for: corruptFile)
+                throw TestFailure(description: "Expected fileIntegrityMismatch for 0-byte preview file")
+            } catch let error as TeleDriveError {
+                try assertEqual(error, .fileIntegrityMismatch(fileName: "empty.png"))
+            }
+
+            // 2. Large file blocked by default, allowed with explicit override, and cached for reuse
+            let bigRemote = tempDir.appendingPathComponent("large.pdf")
+            try Data(repeating: 0x25, count: 1200).write(to: bigRemote)
+            transport.downloadSnapshotProvider = { _ in
+                TelegramFileSnapshot(
+                    fileID: 502, size: 1200, expectedSize: 1200, localPath: bigRemote.path,
+                    isDownloadingActive: false, isDownloadingCompleted: true, downloadedSize: 1200,
+                    remoteID: "r502", remoteUniqueID: "u502",
+                    isUploadingActive: false, isUploadingCompleted: true, uploadedSize: 1200
+                )
+            }
+            let bigFile = DriveFile(id: 502, chatID: 42, telegramMessageID: 502, telegramFileID: 502, name: "large.pdf", size: 1200, mimeType: "application/pdf", modifiedAt: Foundation.Date())
+            do {
+                _ = try await manager.preparePreviewURL(for: bigFile, allowLargeFile: false)
+                throw TestFailure(description: "Expected previewFileTooLarge")
+            } catch let error as TeleDriveError {
+                if case .previewFileTooLarge = error { /* expected */ } else { throw error }
+            }
+
+            let cachedURL = try await manager.preparePreviewURL(for: bigFile, allowLargeFile: true)
+            try assertTrue(FileManager.default.fileExists(atPath: cachedURL.path))
+            try assertEqual(manager.existingCachedURL(for: bigFile)?.path, cachedURL.path)
+
+            // 3. Second 1000-byte file triggers LRU eviction (1200 + 1000 > 1500)
+            let secondRemote = tempDir.appendingPathComponent("second.jpg")
+            try Data(repeating: 0x41, count: 1000).write(to: secondRemote)
+            transport.downloadSnapshotProvider = { _ in
+                TelegramFileSnapshot(
+                    fileID: 503, size: 1000, expectedSize: 1000, localPath: secondRemote.path,
+                    isDownloadingActive: false, isDownloadingCompleted: true, downloadedSize: 1000,
+                    remoteID: "r503", remoteUniqueID: "u503",
+                    isUploadingActive: false, isUploadingCompleted: true, uploadedSize: 1000
+                )
+            }
+            let secondFile = DriveFile(id: 503, chatID: 42, telegramMessageID: 503, telegramFileID: 503, name: "second.jpg", size: 1000, mimeType: "image/jpeg", modifiedAt: Foundation.Date())
+            _ = try await manager.preparePreviewURL(for: secondFile)
+            try assertTrue(manager.cacheSizeBytes() <= 1500)
+        }
+
+        await run("Branding | Developer credit and donation URL validation") {
+            try assertEqual(TeleDriveBrandInfo.developerCredit, "Developed by Riyad Hasan")
+            try assertEqual(TeleDriveBrandInfo.supportButtonTitle, "Support TeleDrive — Buy Me a Coffee")
+            // Placeholder and insecure HTTP must be rejected.
+            try assertTrue(TeleDriveBrandInfo.validatedDonationURL(from: TeleDriveBrandInfo.placeholderDonationURLString) == nil)
+            try assertTrue(TeleDriveBrandInfo.validatedDonationURL(from: "http://buymeacoffee.com/riyad") == nil)
+            try assertTrue(TeleDriveBrandInfo.validatedDonationURL(from: "") == nil)
+            // Verified HTTPS external URL is accepted.
+            let valid = TeleDriveBrandInfo.validatedDonationURL(from: "https://buymeacoffee.com/riyadhasan")
+            try assertEqual(valid?.absoluteString, "https://buymeacoffee.com/riyadhasan")
         }
 
         print("\nResults: \(counters.passed) passed, \(counters.failed) failed")

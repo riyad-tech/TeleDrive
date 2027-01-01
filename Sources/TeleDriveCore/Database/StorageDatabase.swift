@@ -139,6 +139,17 @@ public final class StorageDatabase: Sendable {
                 "CREATE INDEX IF NOT EXISTS idx_files_chat_mime ON files(chat_id, mime_type);",
                 "CREATE INDEX IF NOT EXISTS idx_files_display_name ON files(display_name);"
             ]
+        ),
+        SQLiteMigration(
+            version: 3,
+            name: "upload_queue_folder_batches",
+            statements: [
+                "ALTER TABLE upload_queue ADD COLUMN target_folder_id TEXT;",
+                "ALTER TABLE upload_queue ADD COLUMN batch_id TEXT;",
+                "ALTER TABLE upload_queue ADD COLUMN batch_title TEXT;",
+                "ALTER TABLE upload_queue ADD COLUMN relative_path TEXT;",
+                "CREATE INDEX IF NOT EXISTS idx_upload_queue_batch ON upload_queue(batch_id);"
+            ]
         )
     ]
 
@@ -589,8 +600,9 @@ public final class StorageDatabase: Sendable {
             INSERT INTO upload_queue (
                 id, chat_id, source_path, staged_path, file_name, file_size, mime_type,
                 sha256, status, bytes_uploaded, telegram_temp_message_id, telegram_message_id,
-                telegram_file_id, remote_unique_id, attempt_count, last_error, created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                telegram_file_id, remote_unique_id, attempt_count, last_error,
+                target_folder_id, batch_id, batch_title, relative_path, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(id) DO UPDATE SET
                 staged_path = excluded.staged_path,
                 status = excluded.status,
@@ -601,6 +613,10 @@ public final class StorageDatabase: Sendable {
                 remote_unique_id = excluded.remote_unique_id,
                 attempt_count = excluded.attempt_count,
                 last_error = excluded.last_error,
+                target_folder_id = excluded.target_folder_id,
+                batch_id = excluded.batch_id,
+                batch_title = excluded.batch_title,
+                relative_path = excluded.relative_path,
                 updated_at = excluded.updated_at;
             """,
             bindings: [
@@ -620,6 +636,10 @@ public final class StorageDatabase: Sendable {
                 task.remoteUniqueID.map { .text($0) } ?? .null,
                 .integer(Int64(task.attemptCount)),
                 task.lastError.map { .text($0) } ?? .null,
+                task.targetFolderID.map { .text($0.uuidString) } ?? .null,
+                task.batchID.map { .text($0.uuidString) } ?? .null,
+                task.batchTitle.map { .text($0) } ?? .null,
+                task.relativePath.map { .text($0) } ?? .null,
                 .real(task.createdAt.timeIntervalSince1970),
                 .real(task.updatedAt.timeIntervalSince1970)
             ]
@@ -855,6 +875,10 @@ public final class StorageDatabase: Sendable {
             remoteUniqueID: row.string("remote_unique_id"),
             attemptCount: row.int("attempt_count") ?? 0,
             lastError: row.string("last_error"),
+            targetFolderID: row.string("target_folder_id").flatMap(UUID.init(uuidString:)),
+            batchID: row.string("batch_id").flatMap(UUID.init(uuidString:)),
+            batchTitle: row.string("batch_title"),
+            relativePath: row.string("relative_path"),
             createdAt: Date(timeIntervalSince1970: row.double("created_at") ?? 0),
             updatedAt: Date(timeIntervalSince1970: row.double("updated_at") ?? 0)
         )

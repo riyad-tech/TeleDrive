@@ -4,7 +4,8 @@ import QuickLookUI
 import SwiftUI
 import TeleDriveCore
 
-/// Bridges SwiftUI file selections to macOS's native `QLPreviewPanel`.
+/// Bridges SwiftUI file selections to macOS's native `QLPreviewPanel` with proper lifecycle,
+/// Spacebar toggle/dismissal, keyboard navigation, and Swift 6 strict concurrency safety.
 @MainActor
 public final class QuickLookPresenter: NSObject, QLPreviewPanelDataSource, QLPreviewPanelDelegate {
     public static let shared = QuickLookPresenter()
@@ -15,13 +16,21 @@ public final class QuickLookPresenter: NSObject, QLPreviewPanelDataSource, QLPre
         super.init()
     }
 
-    public func present(urls: [URL]) {
+    public var isVisible: Bool {
+        QLPreviewPanel.sharedPreviewPanelExists() && (QLPreviewPanel.shared()?.isVisible ?? false)
+    }
+
+    /// Presents `urls` in native macOS Quick Look, or updates the open panel cleanly.
+    public func present(urls: [URL], currentIndex: Int = 0) {
         guard !urls.isEmpty else { return }
         previewURLs = urls.map { $0 as NSURL }
         guard let panel = QLPreviewPanel.shared() else { return }
         panel.dataSource = self
         panel.delegate = self
         panel.reloadData()
+        if currentIndex >= 0 && currentIndex < previewURLs.count {
+            panel.currentPreviewItemIndex = currentIndex
+        }
         if panel.isVisible {
             panel.orderFront(nil)
         } else {
@@ -29,12 +38,65 @@ public final class QuickLookPresenter: NSObject, QLPreviewPanelDataSource, QLPre
         }
     }
 
+    /// Toggles Quick Look for Spacebar behavior: dismisses if already showing the same URL, otherwise presents.
+    public func toggle(urls: [URL]) {
+        guard !urls.isEmpty else { return }
+        let incoming = urls.map { $0 as NSURL }
+        if isVisible && previewURLs == incoming {
+            dismiss()
+        } else {
+            present(urls: urls)
+        }
+    }
+
+    public func dismiss() {
+        guard QLPreviewPanel.sharedPreviewPanelExists(),
+              let panel = QLPreviewPanel.shared(),
+              panel.isVisible else { return }
+        panel.orderOut(nil)
+    }
+
     public nonisolated func numberOfPreviewItems(in panel: QLPreviewPanel!) -> Int {
         MainActor.assumeIsolated { previewURLs.count }
     }
 
     public nonisolated func previewPanel(_ panel: QLPreviewPanel!, previewItemAt index: Int) -> (any QLPreviewItem)! {
-        MainActor.assumeIsolated { previewURLs[index] }
+        let item: NSURL = MainActor.assumeIsolated {
+            guard index >= 0 && index < previewURLs.count else { return NSURL() }
+            return previewURLs[index]
+        }
+        return item
+    }
+
+    public nonisolated func previewPanel(_ panel: QLPreviewPanel!, handle event: NSEvent!) -> Bool {
+        guard event.type == .keyDown else { return false }
+        // Spacebar (49) or Escape (53) dismisses Quick Look cleanly.
+        if event.keyCode == 49 || event.keyCode == 53 {
+            MainActor.assumeIsolated {
+                self.dismiss()
+            }
+            return true
+        }
+        return false
+    }
+}
+
+/// SwiftUI wrapper around `QLPreviewView` for inline native previews inside the Universal Preview Sheet.
+struct InlineQuickLookView: NSViewRepresentable {
+    let url: URL
+
+    func makeNSView(context: Context) -> QLPreviewView {
+        let view = QLPreviewView(frame: .zero, style: .normal) ?? QLPreviewView()
+        view.autostarts = true
+        view.previewItem = url as NSURL
+        return view
+    }
+
+    func updateNSView(_ nsView: QLPreviewView, context: Context) {
+        if (nsView.previewItem as? URL) != url {
+            nsView.previewItem = url as NSURL
+            nsView.refreshPreviewItem()
+        }
     }
 }
 
@@ -44,7 +106,7 @@ private final class ThumbnailMemoryCache {
     static let shared = ThumbnailMemoryCache()
     private let cache: NSCache<NSString, NSImage> = {
         let c = NSCache<NSString, NSImage>()
-        c.countLimit = 200
+        c.countLimit = 250
         return c
     }()
 
@@ -55,9 +117,14 @@ private final class ThumbnailMemoryCache {
     func store(_ image: NSImage, forKey key: String) {
         cache.setObject(image, forKey: key as NSString)
     }
+
+    func clear() {
+        cache.removeAllObjects()
+    }
 }
 
-/// Renders a native macOS Quick Look thumbnail when a local/cached file is available, falling back cleanly to an SF Symbol.
+/// Renders a native macOS Quick Look thumbnail (images, PDFs, videos, Office docs) when cached,
+/// cancelling cleanly when switching files and falling back to an SF Symbol.
 struct FileThumbnailView: View {
     let file: DriveFile
     let cachedURL: URL?
@@ -82,7 +149,7 @@ struct FileThumbnailView: View {
         }
         .frame(width: size, height: size)
         .accessibilityHidden(true)
-        .task(id: cachedURL) {
+        .task(id: "\(file.id)_\(cachedURL?.path ?? "none")_\(Int(size))") {
             await loadThumbnail()
         }
     }
@@ -109,6 +176,7 @@ struct FileThumbnailView: View {
                 continuation.resume(returning: rep?.nsImage)
             }
         }
+        guard !Task.isCancelled else { return }
         if let image {
             ThumbnailMemoryCache.shared.store(image, forKey: cacheKey)
         }

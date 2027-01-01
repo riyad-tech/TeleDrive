@@ -67,6 +67,10 @@ public struct UploadTaskRecord: Identifiable, Equatable, Sendable {
     public var remoteUniqueID: String?
     public var attemptCount: Int
     public var lastError: String?
+    public var targetFolderID: UUID?
+    public var batchID: UUID?
+    public var batchTitle: String?
+    public var relativePath: String?
     public let createdAt: Date
     public var updatedAt: Date
 
@@ -87,6 +91,10 @@ public struct UploadTaskRecord: Identifiable, Equatable, Sendable {
         remoteUniqueID: String? = nil,
         attemptCount: Int = 0,
         lastError: String? = nil,
+        targetFolderID: UUID? = nil,
+        batchID: UUID? = nil,
+        batchTitle: String? = nil,
+        relativePath: String? = nil,
         createdAt: Date = Date(),
         updatedAt: Date = Date()
     ) {
@@ -106,6 +114,10 @@ public struct UploadTaskRecord: Identifiable, Equatable, Sendable {
         self.remoteUniqueID = remoteUniqueID
         self.attemptCount = attemptCount
         self.lastError = lastError
+        self.targetFolderID = targetFolderID
+        self.batchID = batchID
+        self.batchTitle = batchTitle
+        self.relativePath = relativePath
         self.createdAt = createdAt
         self.updatedAt = updatedAt
     }

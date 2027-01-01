@@ -105,3 +105,13 @@ swift run TeleDriveVerification
 - **Virtual folders are Mac-local:** Stored in local SQLite and preserved across Telegram syncs.
 
 See [CHANGELOG.md](CHANGELOG.md), [docs/RELEASE_NOTES_v1.0.0.md](docs/RELEASE_NOTES_v1.0.0.md), and [docs/GITHUB_RELEASE_v1.0.0.md](docs/GITHUB_RELEASE_v1.0.0.md) for release details.
+
+## Direct Folder Upload & Universal Preview
+
+- **Direct Folder Upload (`⌘⇧U` / `Upload Folder…` / Drag-and-Drop):** Recursively uploads nested directories while preserving the folder hierarchy in TeleDrive's local SQLite virtual folder tree (schema v3), including empty directories, filename collision disambiguation, batch progress, Cancel Folder Upload, and Retry Failed. *(Telegram itself stores each document flat in the destination chat; TeleDrive binds each Telegram message ID to its virtual folder locally.)*
+- **Universal File Preview & Quick Look (`Space` / Double-Click / Inspector):** Supports images (PNG, JPG, HEIC, GIF, TIFF, WebP), documents (PDF, TXT, RTF, Office formats), and media (MP4, MOV, M4V, MP3, WAV, AAC) with cached instant preview, remote download progress, explicit confirmation for files over 50 MB, corrupt-file rejection, LRU cache eviction, and metadata fallback for unsupported formats.
+
+## Developer & Support
+
+- **Developed by Riyad Hasan**
+- **Support TeleDrive — Buy Me a Coffee:** Available in **About TeleDrive** and **Settings → About**. To enable your live donation link, set `TeleDriveDonationURL` in `Info.plist` (or replace `TeleDriveBrandInfo.placeholderDonationURLString`) with your verified `https://buymeacoffee.com/...` URL.

@@ -57,6 +57,7 @@ struct FileInspectorView: View {
 
                     inspectorRow("Type", value: "\(file.fileCategory.rawValue) (\(file.mimeType))")
                     inspectorRow("Size", value: file.formattedSize)
+                    inspectorRow("Preview Status", value: model.previewCache.existingCachedURL(for: file) != nil ? "Cached locally" : "Remote (downloads on preview)")
                     inspectorRow("Uploaded", value: file.modifiedAt.formatted(date: .abbreviated, time: .shortened))
 
                     if file.displayName != nil && file.displayName != file.name {

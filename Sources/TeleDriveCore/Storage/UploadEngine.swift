@@ -78,7 +78,15 @@ public final class UploadEngine: ObservableObject {
 
     /// Validates, stages (without loading into RAM), and enqueues local files for upload to `chatID`.
     @discardableResult
-    public func enqueue(urls: [URL], chatID: Int64) throws -> [UploadTaskRecord] {
+    public func enqueue(
+        urls: [URL],
+        chatID: Int64,
+        targetFolderID: UUID? = nil,
+        batchID: UUID? = nil,
+        batchTitle: String? = nil,
+        relativePaths: [URL: String] = [:],
+        displayNameOverrides: [URL: String] = [:]
+    ) throws -> [UploadTaskRecord] {
         guard !urls.isEmpty else { return [] }
         try ensureStagingDirectory()
 
@@ -92,18 +100,23 @@ public final class UploadEngine: ObservableObject {
             let metadata = try FileMetadataExtractor.extract(from: url, isPremium: isPremium, computeChecksum: true)
             try DiskSpaceValidator.validateSpace(requiredBytes: metadata.fileSize, at: stagingDirectoryURL)
             let taskID = UUID()
-            let stagedURL = try stageFile(from: url, taskID: taskID, fileName: metadata.fileName)
+            let effectiveFileName = displayNameOverrides[url] ?? metadata.fileName
+            let stagedURL = try stageFile(from: url, taskID: taskID, fileName: effectiveFileName)
 
             let record = UploadTaskRecord(
                 id: taskID,
                 chatID: chatID,
                 sourcePath: url.standardizedFileURL.path,
                 stagedPath: stagedURL.path,
-                fileName: metadata.fileName,
+                fileName: effectiveFileName,
                 fileSize: metadata.fileSize,
                 mimeType: metadata.mimeType,
                 sha256: metadata.sha256,
-                status: .queued
+                status: .queued,
+                targetFolderID: targetFolderID,
+                batchID: batchID,
+                batchTitle: batchTitle,
+                relativePath: relativePaths[url]
             )
             try database.upsertUploadTask(record)
             created.append(record)
@@ -112,6 +125,56 @@ public final class UploadEngine: ObservableObject {
         reloadTasks()
         scheduleQueueProcessing()
         return created
+    }
+
+    /// Active or partially failed folder upload batches grouped by `batchID`.
+    public var folderUploadBatches: [FolderUploadBatchSummary] {
+        let grouped = Dictionary(grouping: tasks.filter { $0.batchID != nil }, by: { $0.batchID! })
+        return grouped.compactMap { batchID, items in
+            guard let first = items.first else { return nil }
+            let completed = items.filter { $0.status == .completed }.count
+            let failed = items.filter { $0.status == .failed }.count
+            let active = items.filter { $0.status.isActive }.count
+            let cancelled = items.filter { $0.status == .cancelled }.count
+            let totalBytes = items.reduce(Int64(0)) { $0 + $1.fileSize }
+            let uploadedBytes = items.reduce(Int64(0)) { $0 + ($1.status == .completed ? $1.fileSize : $1.bytesUploaded) }
+            let progress = totalBytes > 0 ? min(1.0, max(0.0, Double(uploadedBytes) / Double(totalBytes))) : (completed == items.count ? 1.0 : 0.0)
+            return FolderUploadBatchSummary(
+                batchID: batchID,
+                title: first.batchTitle ?? "Folder Upload",
+                totalFiles: items.count,
+                completedFiles: completed,
+                failedFiles: failed,
+                activeFiles: active,
+                cancelledFiles: cancelled,
+                totalBytes: totalBytes,
+                uploadedBytes: uploadedBytes,
+                progress: progress,
+                createdAt: items.map(\.createdAt).min() ?? first.createdAt
+            )
+        }
+        .sorted { $0.createdAt > $1.createdAt }
+    }
+
+    public func cancelBatch(batchID: UUID) async {
+        let matching = tasks.filter { $0.batchID == batchID && $0.status.isActive }
+        for item in matching {
+            await cancelUpload(id: item.id)
+        }
+    }
+
+    @discardableResult
+    public func retryFailedInBatch(batchID: UUID) -> Int {
+        let failed = tasks.filter {
+            $0.batchID == batchID && ($0.status == .failed || $0.status == .cancelled || $0.status == .pausedForNetwork)
+        }
+        var retried = 0
+        for item in failed {
+            if (try? retryUpload(id: item.id)) != nil {
+                retried += 1
+            }
+        }
+        return retried
     }
 
     public func cancelUpload(id: UUID) async {
@@ -333,9 +396,16 @@ public final class UploadEngine: ObservableObject {
             completed.stagedPath = nil
             try? database.upsertUploadTask(completed)
 
-            // Persist SHA-256 alongside the confirmed Telegram file record.
-            let driveFile = message.toDriveFile(existingSHA256: completed.sha256)
+            // Persist SHA-256 and virtual folder mapping alongside the confirmed Telegram file record.
+            var driveFile = message.toDriveFile(existingSHA256: completed.sha256)
+            driveFile.folderID = completed.targetFolderID
+            if completed.fileName != driveFile.name {
+                driveFile.displayName = completed.fileName
+            }
             try? database.upsertFiles([driveFile])
+            if let folderID = completed.targetFolderID {
+                try? database.moveFiles(chatID: completed.chatID, messageIDs: [message.messageID], toFolderID: folderID)
+            }
             try? database.recordOperation(
                 OperationHistoryEntry(
                     kind: .upload,

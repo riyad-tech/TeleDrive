@@ -42,11 +42,22 @@ struct RootView: View {
                 .disabled(!model.isConnected || model.isSyncing)
             }
 
+            ToolbarItem(id: "uploadFolder", placement: .primaryAction) {
+                Button {
+                    model.presentUploadFolderPanel()
+                } label: {
+                    Label("Upload Folder", systemImage: "folder.badge.plus")
+                }
+                .help("Upload an entire folder preserving hierarchy (⌘⇧U)")
+                .accessibilityLabel("Upload Folder")
+                .disabled(!model.isConnected)
+            }
+
             ToolbarItem(id: "upload", placement: .primaryAction) {
                 Button {
                     model.presentUploadPanel()
                 } label: {
-                    Label("Upload", systemImage: "arrow.up.doc")
+                    Label("Upload Files", systemImage: "arrow.up.doc")
                 }
                 .help("Upload files to Telegram (⌘U)")
                 .accessibilityLabel("Upload Files")
@@ -64,6 +75,10 @@ struct RootView: View {
         }
         .sheet(isPresented: $model.isShowingUpdateSheet) {
             UpdateSheetView()
+                .environmentObject(model)
+        }
+        .sheet(item: $model.previewingFile) { file in
+            FilePreviewSheet(file: file)
                 .environmentObject(model)
         }
         .confirmationDialog(

@@ -44,6 +44,7 @@ public final class AppModel: ObservableObject {
     @Published public var isShowingInspector = false
     @Published public var isShowingDestinationSheet = false
     @Published public var isShowingUpdateSheet = false
+    @Published public var previewingFile: DriveFile?
     @Published public private(set) var updateState: UpdateCheckState = .idle
     @Published public var focusSearchToken = UUID()
     @Published public var requestNewFolderToken = UUID()
@@ -106,6 +107,7 @@ public final class AppModel: ObservableObject {
     public let database: StorageDatabase
     public let storageIndex: TelegramStorageIndex
     public let uploadEngine: UploadEngine
+    public let folderUploadCoordinator: FolderUploadCoordinator
     public let downloadEngine: DownloadEngine
     public let fileManagerService: FileManagerService
     public let previewCache: PreviewCacheManager
@@ -152,6 +154,7 @@ public final class AppModel: ObservableObject {
         self.notificationService = notificationService ?? MacNotificationService(preferences: preferences)
         self.storageIndex = TelegramStorageIndex(transport: resolvedTelegram, database: resolvedDB)
         self.uploadEngine = UploadEngine(transport: resolvedTelegram, database: resolvedDB)
+        self.folderUploadCoordinator = FolderUploadCoordinator(database: resolvedDB, uploadEngine: self.uploadEngine)
         self.downloadEngine = DownloadEngine(transport: resolvedTelegram, database: resolvedDB)
         self.fileManagerService = FileManagerService(
             transport: resolvedTelegram,
@@ -670,29 +673,40 @@ public final class AppModel: ObservableObject {
         }
     }
 
-    // MARK: - Quick Look Preview
+    // MARK: - Universal Preview & Quick Look
 
-    public func previewFile(_ file: DriveFile) {
-        errorBanner = nil
+    public func recordFileOpened(_ file: DriveFile) {
         preferences.recordRecentlyOpened(file)
         recentlyOpenedKeys = preferences.recentlyOpenedFileKeys
+    }
 
-        Task {
-            do {
-                statusMessage = "Preparing Quick Look preview for \(file.effectiveName)…"
-                let url = try await previewCache.preparePreviewURL(for: file)
-                QuickLookPresenter.shared.present(urls: [url])
-                statusMessage = "Previewing \(file.effectiveName)."
-            } catch {
-                errorBanner = error.localizedDescription
-                statusMessage = error.localizedDescription
-            }
+    public func previewFile(_ file: DriveFile, preferNativePanelIfCached: Bool = false) {
+        errorBanner = nil
+        recordFileOpened(file)
+
+        if preferNativePanelIfCached, let cachedURL = previewCache.existingCachedURL(for: file) {
+            QuickLookPresenter.shared.toggle(urls: [cachedURL])
+            statusMessage = "Previewing \(file.effectiveName)."
+            return
         }
+
+        // Open Universal Preview Sheet (handles cached inline preview, live download progress,
+        // large-file confirmation, and metadata fallback cleanly without blocking).
+        previewingFile = file
     }
 
     public func previewSelectedFiles() {
-        guard let first = selectedFiles.first else { return }
-        previewFile(first)
+        guard !selectedFiles.isEmpty else { return }
+        let cachedURLs = selectedFiles.compactMap { previewCache.existingCachedURL(for: $0) }
+        if cachedURLs.count == selectedFiles.count && !cachedURLs.isEmpty {
+            QuickLookPresenter.shared.toggle(urls: cachedURLs)
+            if let first = selectedFiles.first {
+                recordFileOpened(first)
+                statusMessage = "Previewing \(first.effectiveName)."
+            }
+        } else if let first = selectedFiles.first {
+            previewFile(first, preferNativePanelIfCached: false)
+        }
     }
 
     // MARK: - Multi-Channel Storage
@@ -962,6 +976,28 @@ public final class AppModel: ObservableObject {
         }
     }
 
+    public var folderUploadBatches: [FolderUploadBatchSummary] {
+        uploadEngine.folderUploadBatches
+    }
+
+    public func presentUploadFolderPanel() {
+        guard isConnected else {
+            connect()
+            return
+        }
+        let panel = NSOpenPanel()
+        panel.title = "Choose Folder to Upload to TeleDrive"
+        panel.prompt = "Upload Folder"
+        panel.canChooseFiles = false
+        panel.canChooseDirectories = true
+        panel.allowsMultipleSelection = true
+        panel.resolvesAliases = true
+
+        if panel.runModal() == .OK, !panel.urls.isEmpty {
+            enqueueUploads(panel.urls)
+        }
+    }
+
     public func enqueueUploads(_ urls: [URL]) {
         guard !urls.isEmpty else { return }
         guard isConnected else {
@@ -969,16 +1005,73 @@ public final class AppModel: ObservableObject {
             return
         }
         errorBanner = nil
+        let targetFolderID = currentFolderID
 
         Task {
             do {
                 let dest = try await storageIndex.ensureDefaultDestination()
-                let created = try uploadEngine.enqueue(urls: urls, chatID: dest.chatID)
-                statusMessage = "Queued \(created.count) file(s) for upload to \(dest.title)."
+                var regularFiles: [URL] = []
+                var directories: [URL] = []
+
+                for url in urls {
+                    var isDir: ObjCBool = false
+                    if FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir), isDir.boolValue {
+                        directories.append(url)
+                    } else {
+                        regularFiles.append(url)
+                    }
+                }
+
+                var totalQueuedFiles = 0
+                var totalCreatedFolders = 0
+                var totalSkipped = 0
+
+                if !regularFiles.isEmpty {
+                    let created = try uploadEngine.enqueue(
+                        urls: regularFiles,
+                        chatID: dest.chatID,
+                        targetFolderID: targetFolderID
+                    )
+                    totalQueuedFiles += created.count
+                }
+
+                for dirURL in directories {
+                    let result = try folderUploadCoordinator.enqueueFolder(
+                        at: dirURL,
+                        chatID: dest.chatID,
+                        parentFolderID: targetFolderID
+                    )
+                    totalQueuedFiles += result.enqueuedFilesCount
+                    totalCreatedFolders += result.createdFoldersCount
+                    totalSkipped += result.skippedInaccessibleCount
+                }
+
+                reloadFolders()
+                refreshVisibleFiles()
+                refreshOperationHistory()
+
+                if !directories.isEmpty {
+                    let skipNote = totalSkipped > 0 ? " (\(totalSkipped) skipped)" : ""
+                    statusMessage = "Queued \(totalQueuedFiles) file(s) across \(totalCreatedFolders) virtual folder(s) for \(dest.title)\(skipNote)."
+                } else {
+                    statusMessage = "Queued \(totalQueuedFiles) file(s) for upload to \(dest.title)."
+                }
             } catch {
                 errorBanner = error.localizedDescription
                 statusMessage = error.localizedDescription
             }
+        }
+    }
+
+    public func cancelFolderUpload(batchID: UUID) {
+        Task { await uploadEngine.cancelBatch(batchID: batchID) }
+    }
+
+    public func retryFailedInFolderUpload(batchID: UUID) {
+        let count = uploadEngine.retryFailedInBatch(batchID: batchID)
+        if count > 0 {
+            errorBanner = nil
+            statusMessage = "Retrying \(count) failed file(s) in folder upload."
         }
     }
 

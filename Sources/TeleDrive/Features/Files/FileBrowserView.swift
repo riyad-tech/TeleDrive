@@ -42,6 +42,10 @@ struct FileBrowserView: View {
                     bulkActionBar
                 }
 
+                if !model.folderUploadBatches.filter({ !$0.isFinished || $0.hasFailures }).isEmpty {
+                    folderUploadBatchesStrip
+                }
+
                 if !model.activeUploads.isEmpty || !model.activeDownloads.isEmpty {
                     activeTransfersStrip
                 }
@@ -225,6 +229,15 @@ struct FileBrowserView: View {
             }
 
             Spacer()
+
+            Button {
+                model.presentUploadFolderPanel()
+            } label: {
+                Label("Upload Folder…", systemImage: "folder.badge.arrow.up")
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.small)
+            .help("Upload an entire folder preserving hierarchy (⌘⇧U)")
 
             Button {
                 newFolderName = ""
@@ -501,6 +514,8 @@ struct FileBrowserView: View {
                                 .foregroundStyle(.orange)
                         }
                     }
+                    .contentShape(Rectangle())
+                    .onTapGesture(count: 2) { model.previewFile(file) }
                     .onDrag {
                         NSItemProvider(object: String(file.telegramMessageID) as NSString)
                     }
@@ -602,6 +617,50 @@ struct FileBrowserView: View {
     }
 
     // MARK: - Strips & Sheets
+
+    private var folderUploadBatchesStrip: some View {
+        VStack(spacing: 6) {
+            ForEach(model.folderUploadBatches.filter { !$0.isFinished || $0.hasFailures }) { batch in
+                HStack(spacing: 10) {
+                    Image(systemName: batch.hasFailures ? "exclamationmark.folder.fill" : "folder.fill.badge.plus")
+                        .foregroundStyle(batch.hasFailures ? .orange : Color.accentColor)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Folder Upload: \(batch.title)")
+                            .font(.caption.weight(.semibold))
+                            .lineLimit(1)
+                        Text("\(batch.completedFiles)/\(batch.totalFiles) completed\(batch.failedFiles > 0 ? " • \(batch.failedFiles) failed" : "")")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    }
+                    ProgressView(value: batch.progress)
+                        .frame(width: 140)
+                    Text("\(Int(batch.progress * 100))%")
+                        .font(.caption2.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    if batch.hasFailures {
+                        Button("Retry Failed") {
+                            model.retryFailedInFolderUpload(batchID: batch.batchID)
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.mini)
+                    }
+                    if !batch.isFinished {
+                        Button("Cancel Folder Upload") {
+                            model.cancelFolderUpload(batchID: batch.batchID)
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.mini)
+                    }
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 7)
+                .background(TeleDriveTheme.Colors.surface, in: RoundedRectangle(cornerRadius: 8))
+            }
+        }
+        .padding(.horizontal, 20)
+        .padding(.bottom, 8)
+    }
 
     private func errorStrip(_ message: String) -> some View {
         HStack(spacing: 10) {

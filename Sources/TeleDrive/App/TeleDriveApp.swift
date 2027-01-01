@@ -6,6 +6,7 @@ import TeleDriveCore
 struct TeleDriveApp: App {
     @StateObject private var appModel = AppModel()
     @AppStorage(AppPreferencesStore.Keys.showMenuBarExtra) private var showMenuBarExtra = true
+    @Environment(\.openWindow) private var openWindow
 
     /// Deduplicating binding prevents macOS `MenuBarExtraController` KVO write-backs from
     /// triggering infinite SwiftUI AttributeGraph invalidation loops.
@@ -46,6 +47,11 @@ struct TeleDriveApp: App {
         .defaultSize(width: 1120, height: 720)
         .windowStyle(.titleBar)
         .commands {
+            CommandGroup(replacing: .appInfo) {
+                Button("About TeleDrive") {
+                    openWindow(id: "about")
+                }
+            }
             SidebarCommands()
             ToolbarCommands()
             CommandGroup(replacing: .newItem) {
@@ -60,6 +66,12 @@ struct TeleDriveApp: App {
                     appModel.presentUploadPanel()
                 }
                 .keyboardShortcut("u", modifiers: [.command])
+                .disabled(!appModel.isConnected)
+
+                Button("Upload Folder…") {
+                    appModel.presentUploadFolderPanel()
+                }
+                .keyboardShortcut("u", modifiers: [.command, .shift])
                 .disabled(!appModel.isConnected)
 
                 Button("Search Files") {
@@ -114,5 +126,10 @@ struct TeleDriveApp: App {
             SettingsView()
                 .environmentObject(appModel)
         }
+
+        Window("About TeleDrive", id: "about") {
+            AboutTeleDriveView()
+        }
+        .windowResizability(.contentSize)
     }
 }
