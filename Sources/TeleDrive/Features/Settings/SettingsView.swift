@@ -60,14 +60,15 @@ struct SettingsView: View {
             }
 
             Section("Storage") {
-                LabeledContent("Storage location", value: "Telegram Saved Messages")
-                Text("File metadata will be indexed locally in SQLite. Telegram remains the remote file store.")
+                LabeledContent("Storage location", value: model.storageDestination?.title ?? "Telegram Saved Messages")
+                LabeledContent("Indexed files", value: "\(model.files.count) (\(model.formattedTotalStoredSize))")
+                Text("File metadata and transfer queues are stored locally in SQLite. Telegram remains the remote file store.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
 
             Section("About") {
-                LabeledContent("Version", value: "0.2.0 (Phase 1)")
+                LabeledContent("Version", value: "0.3.0 (Phase 2)")
                 LabeledContent("Engine", value: "Telegram TDLib (1.8.71)")
             }
         }

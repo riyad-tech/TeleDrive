@@ -11,6 +11,17 @@ public enum TeleDriveError: LocalizedError, Equatable, Sendable {
     case invalidAuthState(expected: String, actual: String)
     case databaseEncryptionKeyMismatch
     case transferLayerNotConfigured
+    case invalidFileURL(String)
+    case fileNotFound(String)
+    case fileNotReadable(String)
+    case directoryUploadUnsupported(String)
+    case emptyFileUnsupported(String)
+    case fileExceedsTelegramLimit(fileName: String, size: Int64, limit: Int64)
+    case fileIntegrityMismatch(fileName: String)
+    case remoteFileUnavailable(String)
+    case rateLimited(retryAfterSeconds: Int)
+    case transferCancelled
+    case databaseError(String)
     case tdlibError(code: Int, message: String)
     case storageDirectoryFailed(String)
 
@@ -33,12 +44,45 @@ public enum TeleDriveError: LocalizedError, Equatable, Sendable {
         case .databaseEncryptionKeyMismatch:
             return "Local Telegram session encryption key does not match the database on disk. Reset the local session to sign in again."
         case .transferLayerNotConfigured:
-            return "Telegram file transfer is scheduled for Phase 2 and is not enabled yet."
+            return "Telegram storage engine is not initialized."
+        case .invalidFileURL(let value):
+            return "Invalid local file URL: \(value)"
+        case .fileNotFound(let name):
+            return "File not found: \(name)"
+        case .fileNotReadable(let name):
+            return "TeleDrive does not have permission to read \(name)."
+        case .directoryUploadUnsupported(let name):
+            return "Folders cannot be uploaded directly yet: \(name)"
+        case .emptyFileUnsupported(let name):
+            return "Telegram does not allow uploading empty (0-byte) files: \(name)"
+        case .fileExceedsTelegramLimit(let fileName, let size, let limit):
+            let formattedSize = ByteCountFormatter.string(fromByteCount: size, countStyle: .file)
+            let formattedLimit = ByteCountFormatter.string(fromByteCount: limit, countStyle: .file)
+            return "\(fileName) (\(formattedSize)) exceeds Telegram's \(formattedLimit) file size limit."
+        case .fileIntegrityMismatch(let fileName):
+            return "Downloaded file \(fileName) failed integrity verification."
+        case .remoteFileUnavailable(let fileName):
+            return "\(fileName) is no longer available in Telegram (message may have been deleted or revoked)."
+        case .rateLimited(let seconds):
+            return "Telegram rate limit reached. Retrying automatically in \(seconds) seconds."
+        case .transferCancelled:
+            return "Transfer was cancelled."
+        case .databaseError(let message):
+            return "Local database error: \(message)"
         case .tdlibError(let code, let message):
             return Self.humanReadableTDLibMessage(code: code, message: message)
         case .storageDirectoryFailed(let details):
             return "Could not prepare local TeleDrive storage directory: \(details)"
         }
+    }
+
+    public static func floodWaitSeconds(from message: String) -> Int? {
+        let upper = message.uppercased()
+        guard upper.contains("FLOOD_WAIT_") else { return nil }
+        let digits = upper.components(separatedBy: "FLOOD_WAIT_").last?
+            .components(separatedBy: CharacterSet.decimalDigits.inverted)
+            .first
+        return digits.flatMap(Int.init)
     }
 
     /// Maps any Swift error (including `TDLibKit.Error`) to a user-facing `TeleDriveError`.

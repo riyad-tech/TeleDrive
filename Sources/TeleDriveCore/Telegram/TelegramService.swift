@@ -9,6 +9,37 @@ private final class SendableTDLibClient: @unchecked Sendable {
     init(_ raw: TDLibClient) {
         self.raw = raw
     }
+
+    func sendDocumentMessage(chatID: Int64, filePath: String, caption: String?) async throws -> TelegramSentMessageHandle {
+        let formattedCaption = caption.map { FormattedText(entities: [], text: $0) }
+        let inputDoc = InputDocument(
+            disableContentTypeDetection: true,
+            document: .inputFileLocal(InputFileLocal(path: filePath)),
+            thumbnail: nil
+        )
+        let content = InputMessageContent.inputMessageDocument(
+            InputMessageDocument(caption: formattedCaption, document: inputDoc)
+        )
+        let tempMessage = try await raw.sendMessage(
+            chatId: chatID,
+            inputMessageContent: content,
+            options: nil,
+            replyMarkup: nil,
+            replyTo: nil,
+            topicId: nil
+        )
+        let fileID: Int
+        if case .messageDocument(let docContent) = tempMessage.content {
+            fileID = docContent.document.document.id
+        } else {
+            fileID = 0
+        }
+        return TelegramSentMessageHandle(
+            temporaryMessageID: tempMessage.id,
+            chatID: tempMessage.chatId,
+            fileID: fileID
+        )
+    }
 }
 
 /// Thread-safe box around `TDLibClientManager`, which manages `td_receive` on a dedicated serial queue.
@@ -22,11 +53,13 @@ private final class SendableTDLibManager: @unchecked Sendable {
 /// Owns the TDLib client lifecycle, encrypted local database setup, authentication state machine,
 /// connection state tracking, and clean logout/reset semantics.
 @MainActor
-public final class TelegramService: ObservableObject, TelegramServicing {
+public final class TelegramService: ObservableObject, TelegramServicing, TelegramStorageTransport {
     public static let shared = TelegramService()
 
     @Published public private(set) var authState: TelegramAuthState = .unconfigured
     @Published public private(set) var connectionState: TelegramConnectionState = .disconnected
+
+    private let storageEventSubject = PassthroughSubject<TelegramStorageEvent, Never>()
 
     public var authStatePublisher: AnyPublisher<TelegramAuthState, Never> {
         $authState.eraseToAnyPublisher()
@@ -34,6 +67,10 @@ public final class TelegramService: ObservableObject, TelegramServicing {
 
     public var connectionStatePublisher: AnyPublisher<TelegramConnectionState, Never> {
         $connectionState.eraseToAnyPublisher()
+    }
+
+    public var storageEventPublisher: AnyPublisher<TelegramStorageEvent, Never> {
+        storageEventSubject.eraseToAnyPublisher()
     }
 
     public var isReady: Bool { authState.isReady }
@@ -271,7 +308,39 @@ public final class TelegramService: ObservableObject, TelegramServicing {
         case .updateAuthorizationState(let authUpdate):
             await handleAuthorizationState(authUpdate.authorizationState)
         case .updateConnectionState(let connUpdate):
-            connectionState = TelegramConnectionState(tdState: connUpdate.state)
+            let mapped = TelegramConnectionState(tdState: connUpdate.state)
+            connectionState = mapped
+            storageEventSubject.send(.connectionStateChanged(mapped))
+        case .updateFile(let fileUpdate):
+            storageEventSubject.send(.fileUpdated(TelegramFileSnapshot(tdFile: fileUpdate.file)))
+        case .updateMessageSendSucceeded(let succeeded):
+            if let parsed = TelegramMessageParser.parse(succeeded.message) {
+                storageEventSubject.send(
+                    .messageSendSucceeded(oldMessageID: succeeded.oldMessageId, message: parsed)
+                )
+            }
+        case .updateMessageSendFailed(let failed):
+            storageEventSubject.send(
+                .messageSendFailed(
+                    oldMessageID: failed.oldMessageId,
+                    errorCode: failed.error.code,
+                    errorMessage: failed.error.message
+                )
+            )
+        case .updateDeleteMessages(let deleted):
+            if !deleted.fromCache {
+                storageEventSubject.send(
+                    .messagesDeleted(
+                        chatID: deleted.chatId,
+                        messageIDs: deleted.messageIds,
+                        isPermanent: deleted.isPermanent
+                    )
+                )
+            }
+        case .updateNewMessage(let newMessage):
+            if let parsed = TelegramMessageParser.parse(newMessage.message) {
+                storageEventSubject.send(.newMessage(parsed))
+            }
         default:
             break
         }
@@ -418,20 +487,134 @@ public final class TelegramService: ObservableObject, TelegramServicing {
         #endif
     }
 
-    // MARK: - Phase 2+ Storage Operations (Implemented in Phase 2)
+    // MARK: - Phase 2 Real TDLib Storage Transport
 
+    public func resolveSavedMessagesChat() async throws -> StorageDestination {
+        guard isReady, let box = clientBox else { throw TeleDriveError.notConnected }
+        do {
+            let userID: Int64
+            if let current = currentUser, current.id > 0 {
+                userID = current.id
+            } else {
+                let me = try await box.raw.getMe()
+                userID = me.id
+            }
+            let chat = try await box.raw.createPrivateChat(force: false, userId: userID)
+            return StorageDestination(
+                chatID: chat.id,
+                title: "Saved Messages",
+                kind: .savedMessages,
+                isDefault: true
+            )
+        } catch {
+            throw TeleDriveError.from(error)
+        }
+    }
+
+    public func getChatHistory(
+        chatID: Int64,
+        fromMessageID: Int64,
+        limit: Int
+    ) async throws -> (messages: [TelegramStorageMessage], oldestRawMessageID: Int64?, rawCount: Int) {
+        guard isReady, let box = clientBox else { throw TeleDriveError.notConnected }
+        do {
+            let response = try await box.raw.getChatHistory(
+                chatId: chatID,
+                fromMessageId: fromMessageID,
+                limit: limit,
+                offset: 0,
+                onlyLocal: false
+            )
+            let rawMessages = response.messages ?? []
+            let oldestRawID = rawMessages.last?.id
+            let parsed = rawMessages.compactMap(TelegramMessageParser.parse)
+            return (messages: parsed, oldestRawMessageID: oldestRawID, rawCount: rawMessages.count)
+        } catch {
+            throw TeleDriveError.from(error)
+        }
+    }
+
+    public func sendDocument(
+        chatID: Int64,
+        localFileURL: URL,
+        caption: String? = nil
+    ) async throws -> TelegramSentMessageHandle {
+        guard isReady, let box = clientBox else { throw TeleDriveError.notConnected }
+        do {
+            return try await box.sendDocumentMessage(
+                chatID: chatID,
+                filePath: localFileURL.path,
+                caption: caption
+            )
+        } catch {
+            throw TeleDriveError.from(error)
+        }
+    }
+
+    public func cancelMessageSend(chatID: Int64, temporaryMessageID: Int64) async throws {
+        guard let box = clientBox else { throw TeleDriveError.notConnected }
+        do {
+            _ = try await box.raw.deleteMessages(
+                chatId: chatID,
+                messageIds: [temporaryMessageID],
+                revoke: true
+            )
+        } catch {
+            throw TeleDriveError.from(error)
+        }
+    }
+
+    public func downloadFile(fileID: Int, priority: Int = 16) async throws -> TelegramFileSnapshot {
+        guard isReady, let box = clientBox else { throw TeleDriveError.notConnected }
+        do {
+            let file = try await box.raw.downloadFile(
+                fileId: fileID,
+                limit: 0,
+                offset: 0,
+                priority: priority,
+                synchronous: false
+            )
+            return TelegramFileSnapshot(tdFile: file)
+        } catch {
+            throw TeleDriveError.from(error)
+        }
+    }
+
+    public func cancelDownloadFile(fileID: Int) async throws {
+        guard let box = clientBox else { throw TeleDriveError.notConnected }
+        do {
+            _ = try await box.raw.cancelDownloadFile(fileId: fileID, onlyIfPending: false)
+        } catch {
+            throw TeleDriveError.from(error)
+        }
+    }
+
+    public func getFile(fileID: Int) async throws -> TelegramFileSnapshot {
+        guard isReady, let box = clientBox else { throw TeleDriveError.notConnected }
+        do {
+            let file = try await box.raw.getFile(fileId: fileID)
+            return TelegramFileSnapshot(tdFile: file)
+        } catch {
+            throw TeleDriveError.from(error)
+        }
+    }
+
+    // Legacy protocol stubs retained for backward compatibility with TelegramServicing.
     public func upload(fileURL: URL) async throws {
-        guard isReady else { throw TeleDriveError.notConnected }
-        throw TeleDriveError.transferLayerNotConfigured
+        let dest = try await resolveSavedMessagesChat()
+        _ = try await sendDocument(chatID: dest.chatID, localFileURL: fileURL, caption: nil)
     }
 
     public func fetchStorageFiles() async throws -> [DriveFile] {
-        guard isReady else { throw TeleDriveError.notConnected }
-        return []
+        let dest = try await resolveSavedMessagesChat()
+        let page = try await getChatHistory(chatID: dest.chatID, fromMessageID: 0, limit: 100)
+        return page.messages.map { $0.toDriveFile() }
     }
 
     public func download(file: DriveFile) async throws {
-        guard isReady else { throw TeleDriveError.notConnected }
-        throw TeleDriveError.transferLayerNotConfigured
+        guard file.telegramFileID > 0 else {
+            throw TeleDriveError.remoteFileUnavailable(file.name)
+        }
+        _ = try await downloadFile(fileID: file.telegramFileID, priority: 16)
     }
 }
